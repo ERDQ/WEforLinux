@@ -36,6 +36,30 @@ Window {
     property bool mousePressed: false
     signal cursorClicked(real xFrac, real yFrac)
 
+    // WE kuralı: fare konumu her karede GLOBAL imleçten okunur (GetCursorPos + ScreenToClient),
+    // imleç bir pencerenin üstündeyken de. Bölme sonucu kırpılmaz (başka monitördeyken 0..1 dışı).
+    // GlobalCursor (we_globalcursor.h) Hyprland IPC ile; yoksa aşağıdaki MouseArea yolu kalır.
+    Connections {
+        target: FrameClock
+        enabled: wallpaperOutputWindow.visible && !wallpaperOutputWindow.wePaused
+        function onTick(dt) { GlobalCursor.poll() }
+    }
+    Connections {
+        target: GlobalCursor
+        function onChanged() {
+            var s = wallpaperOutputWindow.screen
+            if (!GlobalCursor.valid || !s || !(wallpaperOutputWindow.width > 0) || !(wallpaperOutputWindow.height > 0)) return
+            wallpaperOutputWindow.mouseXFrac = (GlobalCursor.x - s.virtualX) / wallpaperOutputWindow.width
+            wallpaperOutputWindow.mouseYFrac = (GlobalCursor.y - s.virtualY) / wallpaperOutputWindow.height
+            if (!globalCursorLogged) {
+                globalCursorLogged = true
+                console.info("[CURSOR] global imleç (Hyprland IPC):", GlobalCursor.x, GlobalCursor.y,
+                             "→", wallpaperOutputWindow.mouseXFrac.toFixed(3), wallpaperOutputWindow.mouseYFrac.toFixed(3))
+            }
+        }
+        property bool globalCursorLogged: false
+    }
+
     // ---- Performans kuralları (we_performance.cpp): 0 sürdür, 1 sustur, 2 duraklat ----
     readonly property int perfAction: Performance.actions[screenName] || 0
     readonly property bool audioSuppressed: perfAction >= 1
@@ -214,27 +238,43 @@ Window {
             setupScripts()
         }
 
-        // ---- Kamera parallax'ı (general.cameraparallax) ----
-        // Kayma (canvas oranı) = fare (-1..1) × amount × mouseinfluence, "delay" ile yumuşatılmış;
-        // her öğe bunu kendi parallaxDepth'i ile çarpıp canvas boyutuyla ölçekler.
-        // [ÇIKARIM] linux-wallpaperengine'deki modelle uyumlu; yön ve ölçek doğrulanmadı. WE:
-        // fare tepkisi sadece cameraparallax açık VE mouseinfluence != 0 iken; varsayılanlar amount 0.5,
-        // delay 0.1, mouseinfluence 0.5.
-        property real parallaxX: 0
-        property real parallaxY: 0
-        readonly property bool parallaxOn: sceneGeneral.cameraParallax === true
+        // ---- Kamera parallax'ı (general.cameraparallax) — WE kuralı ----
+        // Ortografik sahnede, tuval pikseli ve y yukarı:
+        //   etki  i  = mouseinfluence (fare parallax'ı yoksa 0; bkz. main.cpp cameraParallax)
+        //   hedef P* = göz.xy + (W,H)·0.5·(1−i) + (W·fx, H·fy)·i      fx,fy: fare 0..1 (fy yukarı)
+        //   gecikme > 0 ise P += (P* − P)·min((1 − gecikme/3)·10·dt, 1), değilse P = P*  (P başlangıçta 0,0)
+        //   katman kayması = (kök.origin − P) · amount · kök.parallaxDepth   (çocuklar kökün değerleriyle)
+        // Fare ortadayken bile merkezden uzak, derinlikli katmanlar kayıktır (WE'de de öyle).
+        readonly property bool parallaxOn: sceneGeneral.cameraParallaxLayers === true && canvasW > 0 && canvasH > 0
+        readonly property real parallaxAmount: Number(sceneGeneral.cameraParallaxAmount !== undefined ? sceneGeneral.cameraParallaxAmount : 0.5)
+        property real parallaxPX: 0
+        property real parallaxPY: 0
+        // Katmanın ekran pikseli cinsinden kayması (eksen 0: x sağa, 1: y aşağı)
+        function parallaxShift(org, pd, axis) {
+            if (!parallaxOn || !org || !pd) return 0
+            return axis === 0 ? (org[0] - parallaxPX) * parallaxAmount * pd[0] * width / canvasW
+                              : -(org[1] - parallaxPY) * parallaxAmount * pd[1] * height / canvasH
+        }
         Connections {
             target: FrameClock
             enabled: sceneLayersContainer.visible && sceneLayersContainer.parallaxOn && !wallpaperOutputWindow.wePaused
             function onTick(frameTime) {
-                var g = sceneLayersContainer.sceneGeneral
-                var amt = Number(g.cameraParallaxAmount || 0) * Number(g.cameraParallaxMouseInfluence !== undefined ? g.cameraParallaxMouseInfluence : 1)
-                var tx = (wallpaperOutputWindow.mouseXFrac - 0.5) * 2 * amt
-                var ty = (0.5 - wallpaperOutputWindow.mouseYFrac) * 2 * amt
-                var d = Math.max(0.01, Number(g.cameraParallaxDelay || 0.1))
-                var k = 1 - Math.exp(-frameTime / d)
-                sceneLayersContainer.parallaxX += (tx - sceneLayersContainer.parallaxX) * k
-                sceneLayersContainer.parallaxY += (ty - sceneLayersContainer.parallaxY) * k
+                var c = sceneLayersContainer, g = c.sceneGeneral
+                var inf = g.cameraParallax === true ? Number(g.cameraParallaxMouseInfluence) : 0
+                var eye = g.cameraEye || [0, 0]
+                var fx = Math.max(0, Math.min(1, wallpaperOutputWindow.mouseXFrac))
+                var fy = Math.max(0, Math.min(1, 1 - wallpaperOutputWindow.mouseYFrac))
+                var tx = eye[0] + c.canvasW * 0.5 * (1 - inf) + c.canvasW * fx * inf
+                var ty = eye[1] + c.canvasH * 0.5 * (1 - inf) + c.canvasH * fy * inf
+                var d = Number(g.cameraParallaxDelay !== undefined ? g.cameraParallaxDelay : 0.1)
+                if (d > 0) {
+                    var k = Math.min((1 - d / 3) * 10 * frameTime, 1)
+                    c.parallaxPX += (tx - c.parallaxPX) * k
+                    c.parallaxPY += (ty - c.parallaxPY) * k
+                } else {
+                    c.parallaxPX = tx
+                    c.parallaxPY = ty
+                }
             }
         }
 
@@ -302,6 +342,10 @@ Window {
             collectLayers(sceneLayersContainer, layers)
             layers.sort(function(a, b) { return a.z - b.z })
             for (var i = 0; i < layers.length; ++i) sceneScripts.addLayer(layers[i])
+            sceneScripts.setSceneObjects(sceneLayersContainer.sceneGeneral.objects || [])
+            sceneScripts.setResolution(wallpaperOutputWindow.width, wallpaperOutputWindow.height,
+                                       sceneLayersContainer.canvasW || wallpaperOutputWindow.width,
+                                       sceneLayersContainer.canvasH || wallpaperOutputWindow.height)
             // Proje özellikleri: engine.userProperties + applyUserProperties() (project.json general.properties)
             var gp = ((wallpaperOutputWindow.activeConfig.general || {}).properties) || {}
             var up = {}
@@ -312,6 +356,13 @@ Window {
                 var sc = layers[j].layerData.scripts || []
                 for (var k = 0; k < sc.length; ++k) {
                     sceneScripts.addScript(layers[j], sc[k].property, sc[k].script, sc[k].scriptProps || ({}))
+                    ++n
+                }
+                // Efekt örneklerinin visible script'leri (thisObject = efekt)
+                var fx = layers[j].layerData.effects || []
+                for (var f = 0; f < fx.length; ++f) {
+                    if (!fx[f].visibleScript) continue
+                    sceneScripts.addEffectScript(layers[j], f, fx[f].visibleScript.script, fx[f].visibleScript.scriptProps || ({}))
                     ++n
                 }
             }
@@ -329,7 +380,7 @@ Window {
                 for (var v = 0; v < ub.length; ++v)
                     for (var w = 0; w < ub[v].list.length; ++w) {
                         var su = ub[v].list[w]
-                        sceneScripts.addUniformBinding(ub[v].item, su.uniform, su.type, su)
+                        sceneScripts.addUniformBinding(ub[v].item, su.uniform, su.type, su, layers[u])
                         ++n
                     }
             }
@@ -337,7 +388,7 @@ Window {
                 var an = layers[q].layerData.animations || []
                 for (var r = 0; r < an.length; ++r) { sceneScripts.addAnimation(layers[q], an[r].property, an[r].data); ++n }
             }
-            if (n > 0) sceneScripts.start()
+            if (n > 0 || sceneScripts.hasScripts()) sceneScripts.start()
         }
         Timer { id: arrangeTimer; interval: 0; onTriggered: sceneLayersContainer.arrangeBlendSegments() }
 
@@ -407,9 +458,8 @@ Window {
                 textureSize: Qt.size(Math.max(1, particleItem.width * dpr), Math.max(1, particleItem.height * dpr))
             }
             transform: Translate {
-                readonly property var pd: modelData.parallaxDepth || [1, 1]
-                x: sceneLayersContainer.parallaxOn ? pd[0] * sceneLayersContainer.parallaxX * sceneLayersContainer.width : 0
-                y: sceneLayersContainer.parallaxOn ? -pd[1] * sceneLayersContainer.parallaxY * sceneLayersContainer.height : 0
+                x: sceneLayersContainer.parallaxShift(modelData.parallaxOrigin, modelData.parallaxDepth, 0)
+                y: sceneLayersContainer.parallaxShift(modelData.parallaxOrigin, modelData.parallaxDepth, 1)
             }
             z: modelData.zOrder !== undefined ? modelData.zOrder : 0
             config: modelData

@@ -131,7 +131,7 @@ struct SystemDef {
     bool refract = false;
     double startTime = 0;
     // Sahne ortografik (2B) mi: WE eksik ayarların varsayılanlarını buna göre seçer
-    // (ör. turbulence timescale 2B'de 20, 3B'de 1).
+    // (sahne ortografik bayrağı; ör. turbulence timescale 2B'de 20, 3B'de 1).
     bool ortho = true;
     QVector3D presetColor{1, 1, 1};   // override renk kaydırmasının referansı (preset colorn ya da colorrandom ortası)
     std::vector<EmitterDef> emitters;
@@ -164,7 +164,7 @@ struct ChildDef {
 // Sahne objesinin instanceoverride çarpanları
 struct InstanceOverride {
     double rate = 1, lifetime = 1, size = 1, speed = 1, alpha = 1, count = 1, brightness = 1;
-    // "color"/"colorn" (bağlama tip 11): preset'te colorrandom varsa onun min/max renkleri
+    // "color"/"colorn" (WE bağlama tip 11): preset'te colorrandom varsa onun min/max renkleri
     // HSV'de (override − preset'in "colorn"u [yoksa colorrandom min/max ortalaması]) kadar kaydırılır (hue döner, doygunluk ve
     // parlaklık 0..1'e kırpılır). Renk initializer'ı yoksa override taban renk olur.
     // Eskiden rengi doğrudan değiştiriyordu: gri duman + colorn "1 1 1" saf beyaz pus oluyordu (A Lonely Winter);

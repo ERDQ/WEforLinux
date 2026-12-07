@@ -54,6 +54,7 @@
 #include "we_scenescript.h"
 #include "we_frameclock.h"
 #include "we_performance.h"
+#include "we_globalcursor.h"
 #include "we_audiotexture.h"
 #include "we_scene3d.h"
 #include "we_texture.h"
@@ -274,6 +275,27 @@ static void writeThemeAccentForFolder(const QStringList &dirs) {
 // --render-test modunda true: kullanıcı durumuna dokunan yan etkiler (geçmiş, monitör ataması,
 // Quickshell tema rengi, Quickshell istek dosyası, otomatik Steam girişi) kapatılır.
 static bool g_renderTestMode = false;
+
+// Sampler adının doku yuvası: "g_Texture7" -> 7. Çözünürlük uniform'u (g_Texture7Resolution) bu numarayla
+// WE kamera parallax'ı: kayma = (kök.origin − P) × amount × kök.parallaxDepth.
+// Kök = en üst ata; çocuklar onun değerleriyle kayar. Origin'siz kök canvas merkezinde (World::matrix ile aynı).
+static void setParallax(QVariantMap &m, const SceneGeom::World &world, const QJsonObject &obj, double cw, double ch) {
+    const QJsonObject r = world.root(obj);
+    double pd[3] = {1, 1, 0}, org[3] = {cw / 2, ch / 2, 0};
+    SceneGeom::getVec(r, "parallaxDepth", pd);
+    SceneGeom::getVec(r, "origin", org);
+    m["parallaxDepth"] = QVariantList{pd[0], pd[1]};
+    m["parallaxOrigin"] = QVariantList{org[0], org[1]};
+}
+
+// eşleşir, sampler listesindeki sırayla değil (blend: [g_Texture0, g_Texture7(maske), g_Texture1...] gibi
+// sıralarda ikon dokusuna başka dokunun boyutu gidiyordu; Game of Life ikonları 32/13 kat ölçekleniyordu).
+static int samplerSlot(const QString &samplerName, int fallback) {
+    static const QRegularExpression re(QStringLiteral("^g_Texture(\\d+)$"));
+    const auto m = re.match(samplerName);
+    return m.hasMatch() ? m.captured(1).toInt() : fallback;
+}
+
 
 // steamcmd'nin indirdiği/Steam'in kullandığı workshop klasörü adayları (öncelik sırasıyla).
 // Arch'taki steamcmd sarmalayıcısı Steam kökü olarak ~/.steam kullanır.
@@ -1032,7 +1054,8 @@ public:
         QVariantMap g;
         QFile f(findSceneJson(extractDir));
         if (!f.open(QIODevice::ReadOnly)) return g;
-        const QJsonObject gen = QJsonDocument::fromJson(f.readAll()).object().value("general").toObject();
+        const QJsonObject sceneObj = QJsonDocument::fromJson(f.readAll()).object();
+        const QJsonObject gen = sceneObj.value("general").toObject();
         auto num = [&](const char *k, double def) {
             const QJsonValue v = SceneGeom::unwrap(gen.value(QLatin1String(k)));
             return v.isDouble() ? v.toDouble() : (v.isString() ? v.toString().toDouble() : def);
@@ -1086,6 +1109,15 @@ public:
             g["cameraParallax"] = rawCp.isBool() && rawCp.toBool() && rawMi.isDouble() && rawMi.toDouble() != 0.0;
         }
         g["cameraParallaxAmount"] = num("cameraparallaxamount", 0.5);
+        // Katman kaydırması sahne cameraparallax bayrağına (cameraparallax, kullanıcıya bağlıysa değeri)
+        // ve ortografik izdüşüme bağlı; fare etkisi ayrıca yukarıdaki cameraParallax'a. P'nin dayanağı kamera
+        // göz konumu (scene.json camera.eye).
+        g["cameraParallaxLayers"] = SceneGeom::unwrap(gen.value(QLatin1String("cameraparallax"))).toBool();
+        {
+            double eye[3] = {0, 0, 0};
+            SceneGeom::getVec(sceneObj.value("camera").toObject(), "eye", eye);
+            g["cameraEye"] = QVariantList{eye[0], eye[1]};
+        }
         g["cameraParallaxDelay"] = num("cameraparallaxdelay", 0.1);
         g["cameraParallaxMouseInfluence"] = num("cameraparallaxmouseinfluence", 0.5);   // WE varsayılanı 0.5
         // 3B model objeleri henüz çizilemiyor: bu sahnelerde QML clearcolor'ı çizmez, böylece
@@ -1103,6 +1135,41 @@ public:
                 }
             }
             g["hasUnsupported3D"] = has3d;
+            // SceneScript getParent/getChildren/getTransformMatrix için obje hiyerarşisi (id, ebeveyn,
+            // yerel dönüşüm). Katman olarak çizilmeyen ebeveynler (gruplar) de burada; script'ler onları
+            // durağan değerleriyle görür.
+            QVariantList objs;
+            sf.seek(0);
+            for (const QJsonValue &ov : QJsonDocument::fromJson(sf.readAll()).object().value("objects").toArray()) {
+                const QJsonObject o = ov.toObject();
+                const QJsonValue id = SceneGeom::unwrap(o.value("id")), par = SceneGeom::unwrap(o.value("parent"));
+                if (!id.isDouble()) continue;
+                double org[3] = {0, 0, 0}, sc[3] = {1, 1, 1}, an[3] = {0, 0, 0};
+                SceneGeom::getVec(o, "origin", org); SceneGeom::getVec(o, "scale", sc); SceneGeom::getVec(o, "angles", an);
+                // Özellik script'leri ve keyframe animasyonları: katman olarak çizilmeyen objelerde (gruplar)
+                // WeSceneScripts bunları "sanal katman" üzerinde çalıştırır (WE'de her objenin script'i çalışır).
+                QVariantList scripts, anims;
+                for (const char *prop : {"visible", "origin", "scale", "angles", "alpha", "color"}) {
+                    const QJsonValue pv = o.value(QLatin1String(prop));
+                    if (!pv.isObject()) continue;
+                    const QJsonObject po = pv.toObject();
+                    if (po.value("script").isString()) {
+                        QVariantMap sp;
+                        const QJsonObject spo = po.value("scriptproperties").toObject();
+                        for (auto it = spo.begin(); it != spo.end(); ++it) sp.insert(it.key(), SceneGeom::unwrap(it.value()).toVariant());
+                        scripts << QVariantMap{{"property", QString(prop)}, {"script", po.value("script").toString()}, {"scriptProps", sp}};
+                    } else if (po.value("animation").isObject() && QLatin1String(prop) != QLatin1String("visible")) {
+                        anims << QVariantMap{{"property", QString(prop)}, {"data", po.toVariantMap()}};
+                    }
+                }
+                QJsonValue vis = SceneGeom::unwrap(o.value("visible"));
+                objs << QVariantMap{{"id", id.toDouble()}, {"parent", par.isDouble() ? par.toDouble() : -1.0},
+                                    {"name", o.value("name").toString()}, {"visible", vis.isBool() ? vis.toBool() : true},
+                                    {"origin", QVariantList{org[0], org[1], org[2]}}, {"scale", QVariantList{sc[0], sc[1], sc[2]}},
+                                    {"angles", QVariantList{an[0], an[1], an[2]}}, {"scripts", scripts}, {"animations", anims},
+                                    {"config", o.toVariantMap()}};
+            }
+            g["objects"] = objs;
             if (has3d) std::cerr << "[SCENE] 3B model objeleri var (WeScene3D ile çizilir): " << extractDir.toStdString() << std::endl;
         }
         g["cameraShake"] = flag("camerashake", false);
@@ -1173,11 +1240,7 @@ public:
             sys["projectJson"] = QStringList{extractDir + "/project.json",
                                              m_workshopPath + "/" + QFileInfo(extractDir).fileName() + "/project.json"};
             sys["zOrder"] = objIndex;
-            {
-                double pd[3] = {1, 1, 0};
-                SceneGeom::getVec(o, "parallaxDepth", pd);
-                sys["parallaxDepth"] = QVariantList{pd[0], pd[1]};
-            }
+            setParallax(sys, world, o, canvasW, canvasH);
             // Keyframe animasyonlu origin (ör. hareket eden yağmur): item her karede uygular
             {
                 const QJsonValue ov = o.value("origin");
@@ -1519,7 +1582,7 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
                 
                 
                 for (int i = 0; i < tr.samplerNames.size() && i < textureSizes.size(); ++i) {
-                    const QString resName = QString("g_Texture%1Resolution").arg(i);
+                    const QString resName = QString("g_Texture%1Resolution").arg(samplerSlot(tr.samplerNames[i], i));
                     if (!tr.uniformTypeByName.contains(resName)) continue; 
                     const QSize sz = textureSizes[i];
                     const double w = sz.width() > 0 ? sz.width() : 1024.0;
@@ -2003,6 +2066,12 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
                 std::cerr << logPrefix.toStdString() << " transpile başarısız: " << shaderBaseName.toStdString() << std::endl;
                 return effectOut;
             }
+            {
+                // Çok-pass efektte pass/bind "conditions" bu değerlere göre seçilir
+                QVariantMap cm;
+                for (auto it = combos.constBegin(); it != combos.constEnd(); ++it) cm.insert(it.key(), it.value());
+                effectOut["combos"] = cm;
+            }
 
             QString qsbErr;
             const QString vertQsb = ShaderTranspiler::compileWithQsb(ShaderTranspiler::premultipliedIO(tr.vertGlsl), "vert", &qsbErr);
@@ -2136,7 +2205,7 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
             }
 
             for (int i = 0; i < tr.samplerNames.size() && i < textureSizes.size(); ++i) {
-                const QString resName = QString("g_Texture%1Resolution").arg(i);
+                const QString resName = QString("g_Texture%1Resolution").arg(samplerSlot(tr.samplerNames[i], i));
                 if (!tr.uniformTypeByName.contains(resName)) continue;
                 const QSize sz = textureSizes[i];
                 // Dosyaya bağlı doku: kendi boyutu (TexDecoder zaten gerçek görüntü boyutuna
@@ -2147,6 +2216,9 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
                 const double th = sz.height() > 0 ? sz.height() : ownImageSize.height();
                 uniformValues[resName] = QString("%1 %2 %3 %4").arg(tw).arg(th).arg(tw).arg(th);
                 uniformTypes[resName] = "vec4";
+                if (qEnvironmentVariable("WE_DEBUG_FX") == objName)
+                    std::cerr << "[FX-DEBUG] " << objName.toStdString() << " " << resName.toStdString() << " = "
+                              << uniformValues[resName].toString().toStdString() << std::endl;
             }
 
             effectOut["vertQsb"] = "file://" + vertQsb;
@@ -2158,6 +2230,13 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
                     effectOut["textureFlags"] = texFlags;
                 }
             effectOut["uniformValues"] = uniformValues;
+            {
+                // SceneScript IMaterial: materyal anahtarı (ör. "channelMask", "color") → shader uniform'u
+                QVariantMap mk;
+                for (auto it = tr.uniformNameByMaterialKey.constBegin(); it != tr.uniformNameByMaterialKey.constEnd(); ++it)
+                    if (!tr.samplerNames.contains(it.value())) mk[it.key()] = it.value();
+                effectOut["materialKeys"] = mk;
+            }
             effectOut["scriptedUniforms"] = scriptedUniforms;
             effectOut["uniformTypes"] = uniformTypes;
             effectOut["samplerNames"] = tr.samplerNames;
@@ -2218,25 +2297,44 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
                 const bool visScripted = vv.isObject() && vv.toObject().value("script").isString();
                 if (visScripted) {
                     const QJsonValue stored = SceneGeom::unwrap(vv);
-                    if (stored.isBool() && !stored.toBool()) continue;
-                    scriptHidden = SceneGeom::initHidesLayer(vv.toObject().value("script").toString());
+                    // WE: kayıtlı değer false ise obje gizli başlar ama script'leri (diğer özelliklerinkiler de)
+                    // çalışır; script onu gösterebilir ya da shared üzerinden başka katmanlara veri sağlar
+                    // (Katana Girl'ün medya paneli "Holder": renk script'i shared.miPrimaryColor'ı kurar).
+                    scriptHidden = (stored.isBool() && !stored.toBool())
+                                   || SceneGeom::initHidesLayer(vv.toObject().value("script").toString());
                 } else if (!SceneGeom::getBool(obj, "visible", true)) {
                     // Görünmez obje: script'li sahnelerde script onu sonradan gösterebilir
                     // (ör. dino_run'ın zıplama karesi) -> gizli olarak eklenir; yoksa atlanır.
                     if (!sceneHasScripts) continue;
                     scriptHidden = true;
                 }
+                // WE: görünürlük ebeveynden miras alınır; gizli atanın çocukları çizilmez. Script'li sahnelerde
+                // katman yine eklenir (ata script'le görünür olabilir; WeSceneScripts scriptParentHidden'ı yönetir).
+                bool ancScripted = false;
+                if (world.ancestorHidden(obj, &ancScripted) && !sceneHasScripts && !ancScripted) continue;
             }
             // Script'lerin katmanı hareket ettirebilmesi için ham (yerel) geometri
             auto layerGeom = [&](double w, double h) {
-                double o[3] = {canvasW / 2, canvasH / 2, 0}, sc[3] = {1, 1, 1}, an[3] = {0, 0, 0}, sz[3] = {w, h, 0};
+                // origin yoksa: ebeveynsiz obje canvas merkezinde, ebeveynli obje ebeveyninin (0,0,0) noktasında
+                // (SceneGeom::World::matrix ile aynı kural; Game of Life'ın origin'siz RedBtn'i canvas merkezi
+                // kadar kayıp ekran dışında kalıyordu)
+                const bool hasPar = SceneGeom::unwrap(obj.value("parent")).isDouble();
+                double o[3] = {hasPar ? 0.0 : canvasW / 2, hasPar ? 0.0 : canvasH / 2, 0}, sc[3] = {1, 1, 1}, an[3] = {0, 0, 0}, sz[3] = {w, h, 0};
                 SceneGeom::getVec(obj, "origin", o);
                 SceneGeom::getVec(obj, "scale", sc);
                 SceneGeom::getVec(obj, "angles", an);
                 if (SceneGeom::getVec(obj, "size", sz) && (sz[0] <= 0 || sz[1] <= 0)) { sz[0] = w; sz[1] = h; }
                 double fx = 0.5, fy = 0.5;
                 SceneGeom::alignFactors(SceneGeom::getString(obj, "alignment", "center"), fx, fy);
-                return QVariantMap{{"origin", QVariantList{o[0], o[1], o[2]}}, {"scale", QVariantList{sc[0], sc[1], sc[2]}},
+                const QJsonValue oid = SceneGeom::unwrap(obj.value("id"));
+                // Ebeveynin dünya matrisi (2B afin: a b c d tx ty; WE uzayı, y yukarı): script yerel origin/scale/
+                // angles yazınca katman ebeveyne göre yerleşsin (Katana Girl'ün medya paneli sola kayıyordu).
+                QVariantList pw;
+                QMatrix4x4 pm;
+                if (world.parentMatrix(obj, pm))
+                    pw = {double(pm(0, 0)), double(pm(1, 0)), double(pm(0, 1)), double(pm(1, 1)), double(pm(0, 3)), double(pm(1, 3))};
+                return QVariantMap{{"objId", oid.isDouble() ? oid.toDouble() : -1.0}, {"parentWorld", pw},
+                                   {"origin", QVariantList{o[0], o[1], o[2]}}, {"scale", QVariantList{sc[0], sc[1], sc[2]}},
                                    {"angles", QVariantList{an[0], an[1], an[2]}}, {"size", QVariantList{sz[0], sz[1]}},
                                    {"fx", fx}, {"fy", fy}, {"canvasW", canvasW}, {"canvasH", canvasH}};
             };
@@ -2322,11 +2420,7 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
                 tl["zOrder"] = layerObjIndex;
                 tl["blendMode"] = int(SceneGeom::getNumber(obj, "colorBlendMode", 0));
                 tl["geom"] = layerGeom(100, 100);
-                {
-                    double pd[3] = {1, 1, 0};
-                    SceneGeom::getVec(obj, "parallaxDepth", pd);
-                    tl["parallaxDepth"] = QVariantList{pd[0], pd[1]};
-                }
+                setParallax(tl, world, obj, canvasW, canvasH);
                 tl["scripts"] = objScripts;
                 tl["animations"] = objAnims;
                 tl["scriptHidden"] = scriptHidden;
@@ -2345,7 +2439,13 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
             layer["alpha"] = qBound(0.0, SceneGeom::getNumber(obj, "alpha", 1.0), 1.0);
             // DOĞRULANDI (veri): models/util/solidlayer.json düz renkli katmandır, rengi objenin "color"ı.
             layer["isSolid"] = obj.value("image").toString().endsWith("/solidlayer.json");
-            if (layer["isSolid"].toBool()) layer["colorHex"] = SceneGeom::colorHex(obj, "color");
+            if (layer["isSolid"].toBool()) {
+                layer["colorHex"] = SceneGeom::colorHex(obj, "color");
+                // WE: düz katmanın boyutu "size"; "0 0" ise hiçbir şey çizilmez (SandBlack "Player Options":
+                // bizde tam canvas boyutuna düşüp beyaz dikdörtgen olarak görünüyordu)
+                double zs[3] = {1, 1, 0};
+                if (SceneGeom::getVec(obj, "size", zs) && (zs[0] <= 0 || zs[1] <= 0)) layer["zeroSize"] = true;
+            }
             if (isShape) { layer["colorHex"] = "#00000000"; layer["isShape"] = true; }
             // genericimage2: rgb *= brightness; (sürüm 2'de) renk *= color. Düz katmanda renk zaten
             // dolgu rengi. colorBlendMode: arkadaki görüntüyle karışım (common_blending.h).
@@ -2425,7 +2525,16 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
                 // Animasyonlu sprite sheet doku (TEXS): QML kareleri sırayla gösterir
                 if (!ownTexPath.isEmpty()) {
                     const QVariantList frames = readTexSpriteFrames(ownTexPath, ownImageSize);
-                    if (!frames.isEmpty()) layer["spriteFrames"] = frames;
+                    if (!frames.isEmpty()) {
+                        layer["spriteFrames"] = frames;
+                        // WE: sprite sheet katmanın efekt girdisi tek kare boyutundadır
+                        // (g_Texture0Resolution.zw = kare). Game of Life LargeBtn 51x17, 3 kare 17x17:
+                        // blend TRANSFORMUV ikonu tüm sayfa boyutuyla ölçekleyince yatayda eziliyordu.
+                        const QVariantList f0 = frames.first().toList();
+                        const int fw = qRound((f0[2].toDouble() - f0[0].toDouble()) * ownImageSize.width());
+                        const int fh = qRound((f0[3].toDouble() - f0[1].toDouble()) * ownImageSize.height());
+                        if (fw > 0 && fh > 0) ownImageSize = QSize(fw, fh);
+                    }
                 }
             } else {
                 layer["isVideo"] = false;
@@ -2509,7 +2618,10 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
             const QJsonArray effects = DEBUG_DISABLE_ALL_EFFECTS ? QJsonArray() : obj.value("effects").toArray();
             for (const QJsonValue &ev : effects) {
                 const QJsonObject effInstance = ev.toObject();
-                if (!SceneGeom::getBool(effInstance, "visible", true)) continue;
+                // WE: gizli efekt script'le (getEffect(..).visible / efektin kendi visible script'i)
+                // açılabilir. Script'li sahnelerde gizli efekt de zincire "kapalı" olarak eklenir.
+                const bool effVisible = SceneGeom::getBool(effInstance, "visible", true);
+                if (!effVisible && !sceneHasScripts) continue;
 
                 const QString effectFileRel = effInstance.value("file").toString();
                 if (effectFileRel.isEmpty()) continue;
@@ -2520,6 +2632,21 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
                     std::cerr << "[LAYER-RESOLVE] effect.json açılamadı: " << effectFileRel.toStdString() << std::endl;
                     continue;
                 }
+                // SceneScript getEffect(ad): editörde verilen ad (örnek "name"), yoksa effect.json'daki ad
+                QVariantMap fxMeta;
+                {
+                    const QString instName = effInstance.value("name").toString();
+                    fxMeta["fxName"] = instName.isEmpty() ? effectDef.value("name").toString() : instName;
+                    fxMeta["fxHidden"] = !effVisible;
+                    const QJsonValue vv = effInstance.value("visible");
+                    if (vv.isObject() && vv.toObject().value("script").isString()) {
+                        QVariantMap sp;
+                        const QJsonObject spo = vv.toObject().value("scriptproperties").toObject();
+                        for (auto it = spo.begin(); it != spo.end(); ++it) sp.insert(it.key(), SceneGeom::unwrap(it.value()).toVariant());
+                        fxMeta["visibleScript"] = QVariantMap{{"script", vv.toObject().value("script").toString()}, {"scriptProps", sp}};
+                    }
+                }
+                auto withMeta = [&](QVariantMap m) { for (auto it = fxMeta.constBegin(); it != fxMeta.constEnd(); ++it) m[it.key()] = it.value(); return m; };
 
                 const QJsonArray defPasses = effectDef.value("passes").toArray();
                 const QJsonArray instancePassesArr = effInstance.value("passes").toArray();
@@ -2536,7 +2663,7 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
                     QVariantMap effectOut = resolveMaterialPass(materialRel, instPass0, ownImageSize,
                                                                  objName, layerCopyBg, "[LAYER-RESOLVE]");
                     if (effectOut.isEmpty()) continue;
-                    layerEffects.append(effectOut);
+                    layerEffects.append(withMeta(effectOut));
                     continue;
                 }
 
@@ -2554,24 +2681,57 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
                 // zincirlemesi SceneLayerDelegate.qml'de kuruluyor.
                 bool allPassesOk = true;
                 QVariantList multiPasses;
-                for (int p = 0; p < defPasses.size() && allPassesOk; ++p) {
+                // (1) Materyalli pass'lar çözülür. Sahnedeki örnek pass'ları yalnızca materyalli
+                //     pass'larla sırayla eşleşir ("command" pass'larının örnek karşılığı yok).
+                QVector<QVariantMap> resolved(defPasses.size());
+                QVariantMap effCombos;   // pass/bind "conditions" için efektin combo değerleri
+                for (int p = 0, inst = 0; p < defPasses.size() && allPassesOk; ++p) {
                     const QJsonObject defPass = defPasses[p].toObject();
+                    if (defPass.contains("command")) continue;
                     const QString materialRel = defPass.value("material").toString();
-                    const QJsonObject instPass = (p < instancePassesArr.size())
-                        ? instancePassesArr.at(p).toObject() : QJsonObject();
+                    const QJsonObject instPass = (inst < instancePassesArr.size())
+                        ? instancePassesArr.at(inst).toObject() : QJsonObject();
+                    ++inst;
                     const QString logPrefix = QString("[LAYER-RESOLVE][%1 pass %2/%3]")
                                                    .arg(objName).arg(p + 1).arg(defPasses.size());
-
                     QVariantMap sub = resolveMaterialPass(materialRel, instPass, ownImageSize,
                                                            objName, layerCopyBg, logPrefix);
-                    if (sub.isEmpty()) { allPassesOk = false; break; }
-
+                    if (sub.isEmpty()) {
+                        std::cerr << logPrefix.toStdString() << " materyal çözülemedi: " << materialRel.toStdString() << std::endl;
+                        allPassesOk = false; break;
+                    }
+                    const QVariantMap cm = sub.value("combos").toMap();
+                    for (auto it = cm.constBegin(); it != cm.constEnd(); ++it)
+                        if (!effCombos.contains(it.key()) || it.value().toInt() != 0) effCombos[it.key()] = it.value();
+                    resolved[p] = sub;
+                }
+                // WE: "conditions": [{"COMBO": değer}, ...] hepsi tutmalı; tutmayan pass/bind yok sayılır
+                auto condOk = [&](const QJsonObject &o) {
+                    for (const QJsonValue &cv : o.value("conditions").toArray()) {
+                        const QJsonObject c = cv.toObject();
+                        for (auto it = c.constBegin(); it != c.constEnd(); ++it)
+                            if (effCombos.value(it.key().toUpper(), 0).toInt() != it.value().toInt()) return false;
+                    }
+                    return true;
+                };
+                // (2) Sıralı pass listesi: materyalli pass'lar + "copy"/"swap" komutları
+                for (int p = 0; p < defPasses.size() && allPassesOk; ++p) {
+                    const QJsonObject defPass = defPasses[p].toObject();
+                    if (!condOk(defPass)) continue;
+                    if (defPass.contains("command")) {
+                        multiPasses << QVariantMap{{"command", defPass.value("command").toString()},
+                                                   {"source", defPass.value("source").toString()},
+                                                   {"target", defPass.value("target").toString()}};
+                        continue;
+                    }
+                    QVariantMap sub = resolved[p];
                     sub["target"] = defPass.value("target").toString(); // boşsa: bu pass zincirin görünür sonucu
 
                     QVariantList bindList;
                     const QJsonArray bindArr = defPass.value("bind").toArray();
                     for (const QJsonValue &bv : bindArr) {
                         const QJsonObject b = bv.toObject();
+                        if (!condOk(b)) continue;
                         QVariantMap bm;
                         bm["name"] = b.value("name").toString();   // "previous" ya da bir fbo adı
                         bm["index"] = b.value("index").toInt();    // g_Texture{index}
@@ -2605,7 +2765,7 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
                 effectOut["multiPass"] = true;
                 effectOut["passes"] = multiPasses;
                 effectOut["fbos"] = fbosOut;
-                layerEffects.append(effectOut);
+                layerEffects.append(withMeta(effectOut));
 
                 std::cerr << "[LAYER-RESOLVE] Obje '" << objName.toStdString()
                            << "' -> ÇOK-PASS efekt eklendi: " << effectFileRel.toStdString()
@@ -2618,13 +2778,11 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
 
             layer["geom"] = layerGeom(ownImageSize.width(), ownImageSize.height());
             {
-                double pd[3] = {1, 1, 0};
-                SceneGeom::getVec(obj, "parallaxDepth", pd);
+                setParallax(layer, world, obj, canvasW, canvasH);
                 // Tam ekran katman (models/util/fullscreenlayer: "fullscreen": true) her zaman ekranı kaplar,
                 // kamera parallax'ı onu kaydırmaz. Sealed'daki "-----" ayraçları derinlik 1 taşıyor: kayınca
                 // altlarındaki sahnenin kopyası fareyle yarım ekran kayıyordu.
-                if (layer.value("_modelFullscreen").toBool()) pd[0] = pd[1] = 0;
-                layer["parallaxDepth"] = QVariantList{pd[0], pd[1]};
+                if (layer.value("_modelFullscreen").toBool()) layer["parallaxDepth"] = QVariantList{0.0, 0.0};
             }
             layer["scripts"] = objScripts;
             layer["animations"] = objAnims;
@@ -3453,6 +3611,9 @@ private:
             }
         }
 
+        // Kütüphane henüz taranmadıysa (uygulama az önce açıldı) istek kaybolmasın: işlendi işaretini geri al
+        m_settings->setValue("misc/lastProcessedRequestMtimeMs", lastProcessed);
+        m_settings->sync();
         std::cerr << "[QUICKSHELL] Seçilen klasör kütüphanede bulunamadı, "
                      "sonraki pollde tekrar denenecek (id='" << folderId.toStdString()
                    << "'). Kütüphanede kaç öğe var: " << m_allWallpapers.size() << std::endl;
@@ -3719,6 +3880,16 @@ private:
         win->show();
         m_windows[name] = win;
 
+        // awww (Quickshell'in resim duvar kağıdı) bu pencerenin altında gizli kalır: ilk kare çizilince,
+        // bütün monitörler uygulamanın penceresiyle kaplıysa kapatılır (bkz. stopAwwwIfCovered).
+        {
+            auto conn = std::make_shared<QMetaObject::Connection>();
+            *conn = connect(win, &QQuickWindow::frameSwapped, this, [this, conn]() {
+                QObject::disconnect(*conn);
+                QTimer::singleShot(2500, this, &OutputWindowManager::stopAwwwIfCovered);
+            }, Qt::QueuedConnection);
+        }
+
         
         
         if (reapply) {
@@ -3728,6 +3899,23 @@ private:
                 if (guardedManager) guardedManager->reapplyForScreen(screenName);
             });
         }
+    }
+
+    // Her monitörde bizim duvar kağıdı penceremiz varsa awww/swww gereksiz (altında görünmeden bellek ve
+    // GPU harcar): kapat. Quickshell bir resim uyguladığında "@clear" ile pencerelerimiz kapanır ve awww'yi
+    // kendisi yeniden başlatır. Kapatmamak için: WE_KEEP_AWWW=1.
+    void stopAwwwIfCovered() {
+        if (g_renderTestMode || qEnvironmentVariableIsSet("WE_KEEP_AWWW")) return;
+        const auto screens = QGuiApplication::screens();
+        if (screens.isEmpty()) return;
+        for (QScreen *s : screens) {
+            QQuickWindow *w = m_windows.value(s->name());
+            if (!w || !w->isVisible()) return;   // bu monitörde hâlâ awww görünüyor
+        }
+        std::cerr << "[AWWW] Duvar kağıdı tüm monitörleri kaplıyor, awww kapatılıyor." << std::endl;
+        QProcess::startDetached(QStringLiteral("sh"), {QStringLiteral("-c"),
+            QStringLiteral("for b in awww swww; do command -v $b >/dev/null 2>&1 && $b kill >/dev/null 2>&1; "
+                           "pkill -u \"$(id -u)\" -x ${b}-daemon >/dev/null 2>&1; done; exit 0")});
     }
 
     QQmlEngine *m_engine;
@@ -3955,6 +4143,7 @@ int main(int argc, char *argv[]) {
     if (libraryWindow && !daemonMode) {
         libraryWindow->show();
     } else if (libraryWindow && daemonMode) {
+    engine.rootContext()->setContextProperty("GlobalCursor", WeGlobalCursor::instance());
         libraryWindow->hide(); // main.qml'de visible: true olduğu için burada gerçekten gizle
         std::cerr << "[DAEMON] Daemon modu: GUI gizlendi, arka planda çalışılıyor." << std::endl;
     }

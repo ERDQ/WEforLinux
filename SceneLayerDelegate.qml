@@ -16,7 +16,14 @@ Item {
     property real scriptAlpha: -1
     property int scriptVisible: -1
     property string scriptText: ""
+    // Bir atanın dönüşümü script/animasyonla değişince canlı ebeveyn matrisi (a b c d tx ty; WeSceneScripts)
+    property var scriptParentWorld: null
+    // Gizli bir ata (WE: görünürlük ebeveynden miras alınır)
+    property bool scriptParentHidden: false
+    // Script'in denetlediği doku animasyonu zamanı (sn; -1 = ortak saat). WeSceneScripts::texAnim
+    property real scriptTexTime: -1
     readonly property bool scriptGeom: scriptOrigin !== null || scriptScale !== null || scriptAngles !== null
+                                       || scriptParentWorld !== null
                                        || !!(layerData && layerData.scriptCreated)
     // Script konumu değiştirdiyse dikdörtgen ham geometriden hesaplanır (WE: y yukarı, açı derece,
     // saat yönü tersi). Ebeveyn zinciri bu yolda yok sayılır.
@@ -25,12 +32,28 @@ Item {
         var g = layerData.geom
         var cw = Number(g.canvasW) || Number(parent.canvasW) || 1920, ch = Number(g.canvasH) || Number(parent.canvasH) || 1080
         var k = parent.width / cw
-        var o = scriptOrigin || g.origin, sc = scriptScale || g.scale, an = scriptAngles || g.angles
+        // scriptAngles derece; ham g.angles sahne JSON'u gibi radyan
+        var o = scriptOrigin || g.origin, sc = scriptScale || g.scale
+        var an = scriptAngles || [g.angles[0] * 180 / Math.PI, g.angles[1] * 180 / Math.PI, g.angles[2] * 180 / Math.PI]
         var w = Math.abs(g.size[0] * sc[0]), h = Math.abs(g.size[1] * sc[1])
         var a = an[2] * Math.PI / 180
         var dx = (0.5 - (g.fx !== undefined ? g.fx : 0.5)) * w, dy = (0.5 - (g.fy !== undefined ? g.fy : 0.5)) * h
         var cx = o[0] + dx * Math.cos(a) - dy * Math.sin(a), cy = o[1] + dx * Math.sin(a) + dy * Math.cos(a)
-        return { x: cx * k - w * k / 2, y: (ch - cy) * k - h * k / 2, w: w * k, h: h * k, r: -an[2] }
+        var rot = an[2]
+        // Ebeveynli katman: yerel değerler ebeveynin dünya matrisiyle (a b c d tx ty) dünyaya taşınır
+        var P = scriptParentWorld || g.parentWorld
+        var psx = 1, psy = 1
+        if (P && P.length === 6) {
+            var px = P[0] * cx + P[2] * cy + P[4], py = P[1] * cx + P[3] * cy + P[5]
+            psx = Math.sqrt(P[0] * P[0] + P[1] * P[1]); psy = Math.sqrt(P[2] * P[2] + P[3] * P[3])
+            cx = px; cy = py; w *= psx; h *= psy
+            rot += Math.atan2(P[1], P[0]) * 180 / Math.PI
+        }
+        // Metin: yazı boyutu yükleme anındaki (durağan) ölçeğe göre; script/ebeveyn ölçeği değişince oranı
+        var P0 = g.parentWorld, s0x = Math.abs(g.scale[0]), s0y = Math.abs(g.scale[1])
+        if (P0 && P0.length === 6) { s0x *= Math.sqrt(P0[0] * P0[0] + P0[1] * P0[1]); s0y *= Math.sqrt(P0[2] * P0[2] + P0[3] * P0[3]) }
+        var tx = s0x > 1e-9 ? Math.abs(sc[0]) * psx / s0x : 1, ty = s0y > 1e-9 ? Math.abs(sc[1]) * psy / s0y : 1
+        return { x: cx * k - w * k / 2, y: (ch - cy) * k - h * k / 2, w: w * k, h: h * k, r: -rot, tx: tx, ty: ty }
     }
     // Tam ekran katman (models/util/fullscreenlayer): WE'de kırpma uzayında çizilir, canvas'ı değil
     // görünür EKRANI kaplar. Canvas ekrandan farklı oranlıysa (cover ile taşan kısım kesilir) canvas'a
@@ -49,7 +72,7 @@ Item {
     rotation: scriptRect ? scriptRect.r : ((layerData && layerData.rotation !== undefined) ? layerData.rotation : 0)
     z: (layerData && layerData.zOrder !== undefined) ? layerData.zOrder : layerIndex
     opacity: scriptAlpha >= 0 ? scriptAlpha : ((layerData && layerData.alpha !== undefined) ? layerData.alpha : 1)
-    visible: scriptVisible >= 0 ? scriptVisible === 1 : !(layerData && layerData.scriptHidden)
+    visible: !scriptParentHidden && (scriptVisible >= 0 ? scriptVisible === 1 : !(layerData && layerData.scriptHidden))
     // Kamera parallax'ı: sahne kaymasını bu katmanın derinliğiyle ölçekle (WallpaperOutput.qml)
     readonly property var parallaxScene: {
         var p = parent
@@ -63,10 +86,10 @@ Item {
             xScale: (layerRoot.layerData && layerRoot.layerData.mirrorX === true) ? -1 : 1
         },
         Translate {
-            readonly property var pd: (layerRoot.layerData && layerRoot.layerData.parallaxDepth) ? layerRoot.layerData.parallaxDepth : [1, 1]
+            // WE kuralı: WallpaperOutput.qml parallaxShift (kök origin − P) × amount × kök derinliği
             readonly property var sc: layerRoot.parallaxScene
-            x: (sc && sc.parallaxOn) ? pd[0] * sc.parallaxX * sc.width : 0
-            y: (sc && sc.parallaxOn) ? -pd[1] * sc.parallaxY * sc.height : 0
+            x: (sc && sc.parallaxOn && layerRoot.layerData) ? sc.parallaxShift(layerRoot.layerData.parallaxOrigin, layerRoot.layerData.parallaxDepth, 0) : 0
+            y: (sc && sc.parallaxOn && layerRoot.layerData) ? sc.parallaxShift(layerRoot.layerData.parallaxOrigin, layerRoot.layerData.parallaxDepth, 1) : 0
         }
     ]
     // Metin kutusu WE'nin kaydettiği andaki metne göre boyutlanmış; içerik değişince (saat vb.)
@@ -154,7 +177,7 @@ Item {
         }
         readonly property int frameIndex: {
             if (!animated || sheetDuration <= 0) return 0
-            var t = wallpaperOutputWindow.sharedTime % sheetDuration
+            var t = (layerRoot.scriptTexTime >= 0 ? layerRoot.scriptTexTime : wallpaperOutputWindow.sharedTime) % sheetDuration
             for (var i = 0; i < frames.length; ++i) {
                 t -= Math.max(0, frames[i][4])
                 if (t < 0) return i
@@ -179,7 +202,7 @@ Item {
     Rectangle {
         id: layerSolidRect
         anchors.fill: parent
-        visible: !!(layerData && layerData.isSolid)
+        visible: !!(layerData && layerData.isSolid && !layerData.zeroSize)
         color: (layerData && layerData.colorHex) ? layerData.colorHex : "#ffffff"
     }
 
@@ -203,10 +226,13 @@ Item {
         // Efekt zincirine giren metin kendi dikdörtgeninden yakalanıp katman boyutuna gerildiği için
         // aynı sonucu verir (dönüşüm ShaderEffectSource'ta yok sayılır, genişlik farkı yeterli).
         readonly property real scaleX: (layerData && layerData.textScaleX > 0) ? layerData.textScaleX : 1
-        width: parent.width / scaleX
-        height: parent.height
-        transform: Scale { xScale: layerTextItem.scaleX }
-        visible: !!(layerData && layerData.isText)
+        // Script/ebeveyn ölçeğinin durağan ölçeğe oranı (ör. medya paneli kapanırken x ölçeği 0'a iner)
+        readonly property real dynX: layerRoot.scriptRect ? layerRoot.scriptRect.tx : 1
+        readonly property real dynY: layerRoot.scriptRect ? layerRoot.scriptRect.ty : 1
+        width: parent.width / (scaleX * Math.max(dynX, 0.001))
+        height: parent.height / Math.max(dynY, 0.001)
+        transform: Scale { xScale: layerTextItem.scaleX * layerTextItem.dynX; yScale: layerTextItem.dynY }
+        visible: !!(layerData && layerData.isText) && dynX > 0.001 && dynY > 0.001
         // Script'li metinler (saat, tarih): her saniye çalıştırılır; script yoksa ya da
         // hata verirse sahnedeki başlangıç değeri gösterilir.
         property string dynText: ""
@@ -321,6 +347,10 @@ Item {
         qmlString += "    property real g_Time: wallpaperOutputWindow.sharedTime\n"
         qmlString += "    property size g_Resolution: Qt.size(width, height)\n"
         qmlString += "    property size we_ItemSize: Qt.size(width, height)\n"
+        // SceneScript efekt görünürlüğü: kapalı efekt çizilmez, zincirde girdisi (fxInput) bir sonrakine geçer
+        qmlString += "    property bool fxEnabled: true\n"
+        qmlString += "    property var fxInput: null\n"
+        qmlString += "    visible: fxEnabled\n"
 
         var declaredProps = { "g_Time": true, "g_Resolution": true, "we_ItemSize": true }
 
@@ -437,10 +467,11 @@ Item {
                                      (qmlType === "vector4d" ? ", 0, 0" : "") + ")\n"
                     } else if (uniformName === "g_ParallaxPosition") {
                         // depthparallax.vert: prlxInput = g_ParallaxPosition * 2 - 1 → 0..1, merkez 0.5.
+                        // WE: clamp(P / (W,H), 0, 1); P = kamera parallax noktası (gecikmeli).
                         // Sahnenin kamera parallax'ı kapalıysa sabit merkez (Leviathan Axe: WE'de fareyle
                         // oynamıyor). Eskiden -1..1 veriliyordu: fare dururken bile görüntü tam kayıyordu.
                         qmlString += "    property vector2d " + uniformName +
-                                     ": (layerRoot.parallaxScene && layerRoot.parallaxScene.parallaxOn) ? Qt.vector2d(wallpaperOutputWindow.mouseXFrac, 1 - wallpaperOutputWindow.mouseYFrac) : Qt.vector2d(0.5, 0.5)\n"
+                                     ": (layerRoot.parallaxScene && layerRoot.parallaxScene.parallaxOn) ? Qt.vector2d(Math.max(0, Math.min(1, layerRoot.parallaxScene.parallaxPX / layerRoot.parallaxScene.canvasW)), Math.max(0, Math.min(1, layerRoot.parallaxScene.parallaxPY / layerRoot.parallaxScene.canvasH))) : Qt.vector2d(0.5, 0.5)\n"
                     } else if (uniformName === "g_PointerPosition" || uniformName === "g_PointerPositionLast") {
                         // 0..1, y yukarı (xray.vert: "Flip pointer screen space Y to match texture space Y")
                         qmlString += "    property vector2d " + uniformName +
@@ -474,6 +505,44 @@ Item {
     // Script'e / keyframe'e bağlı efekt uniform'ları: WallpaperOutput.setupScripts bunları
     // WeSceneScripts'e kaydeder ({item, list})
     property var uniformBindings: []
+    // Efekt dizinine göre oluşturulan öğe (SceneScript getEffect; çok-pass efektlerde kutu öğesi)
+    property var effectItems: []
+    // Kapalı efektleri atlayarak zincirin gerçek çıktısı
+    function fxOut(it) {
+        var guard = 0
+        while (it && it.fxEnabled === false && guard++ < 64) it = it.fxInput
+        return it
+    }
+    function bindChainInput(item, eff, inputItem) {
+        if (!item || !eff.samplerNames || eff.samplerNames.length === 0) return
+        if (eff.textures && eff.textures[0]) return
+        var src = item[eff.samplerNames[0]]
+        if (!src) return
+        src.sourceItem = Qt.binding(function() { return item.fxEnabled ? layerRoot.fxOut(inputItem) : null })
+        src.hideSource = true
+    }
+    // SceneScript'ten: efektin görünürlüğü ve materyal değerleri
+    function setEffectVisible(index, on) {
+        var it = effectItems[index]
+        if (it && it.fxEnabled !== undefined) it.fxEnabled = !!on
+    }
+    function setEffectMaterial(index, key, value) {
+        var it = effectItems[index]
+        var effs = (layerData && layerData.effects) ? layerData.effects : []
+        var eff = effs[index]
+        if (!it || !eff || !eff.materialKeys) return
+        var u = eff.materialKeys[key]
+        if (!u || it[u] === undefined) return
+        var t = (eff.allUniformTypes && eff.allUniformTypes[u]) || (eff.uniformTypes && eff.uniformTypes[u]) || ""
+        var v = value
+        // C++'tan gelen QVariantList JS dizisi değil (Array.isArray false); uzunluğa bak
+        if (v !== null && typeof v === "object" && v.length !== undefined) {
+            if (t === "vec2" || v.length === 2) v = Qt.vector2d(v[0], v[1])
+            else if (t === "vec3" || v.length === 3) v = Qt.vector3d(v[0], v[1], v[2])
+            else v = Qt.vector4d(v[0], v[1], v[2], v.length > 3 ? v[3] : 1)
+        }
+        it[u] = v
+    }
     function createEffectItem(eff, uniqueName) {
         try {
             var created = Qt.createQmlObject(buildEffectQmlString(eff), layerEffectsHost, uniqueName)
@@ -549,11 +618,29 @@ Item {
 
         var fboItems = {}
         var finalItem = null
+        var pending = []   // henüz üretilmemiş FBO'yu okuyan bağlar: önceki karenin içeriği
 
         for (var p = 0; p < eff.passes.length; p++) {
             var subEff = eff.passes[p]
+            // WE komut pass'ları: "copy" hedef FBO'ya kaynağın içeriğini, "swap" iki FBO'yu
+            // değiş tokuş eder. Canlı ShaderEffectSource modelinde bu, ad -> üretici eşlemesinin
+            // güncellenmesidir; kare sonundaki eşleme bir sonraki karede okunan içeriktir.
+            if (subEff.command) {
+                if (subEff.command === "copy") {
+                    if (fboItems[subEff.source]) fboItems[subEff.target] = fboItems[subEff.source]
+                } else if (subEff.command === "swap") {
+                    var tmp = fboItems[subEff.source]
+                    fboItems[subEff.source] = fboItems[subEff.target]
+                    fboItems[subEff.target] = tmp
+                }
+                continue
+            }
             var item = createEffectItem(subEff, uniqueBaseName + "_p" + p)
             if (!item) { finalItem = null; break }
+            // Pass'ın script/animasyonlu sabitleri de bağlanır (WE her pass'ın constantshadervalues
+            // script'ini çalıştırır; Game of Life: Canvas pass 2 birthSurvive -> shared.rulesetValid)
+            if (subEff.scriptedUniforms && subEff.scriptedUniforms.length > 0)
+                uniformBindings.push({ item: item, list: subEff.scriptedUniforms })
 
             var binds = subEff.bind || []
             for (var b = 0; b < binds.length; b++) {
@@ -563,7 +650,8 @@ Item {
                     bindSampler(item, subEff, idx, inputSourceItem)
                 } else {
                     var producer = fboItems[bindName]
-                    bindSampler(item, subEff, idx, producer)
+                    if (producer) bindSampler(item, subEff, idx, producer)
+                    else pending.push({ item: item, eff: subEff, index: idx, name: bindName })
                     var scale = fboScaleByName[bindName] || 1
                     var fw = Math.max(1, Math.round(layerRoot.width / scale))
                     var fh = Math.max(1, Math.round(layerRoot.height / scale))
@@ -578,11 +666,24 @@ Item {
             }
         }
 
+        // Kalıcı ("memory") FBO'lar: üreticisi kare sonunda belli olan ad. Kaynak öğe aynı zincirde
+        // kendisini dolaylı okuduğu için ShaderEffectSource recursive olmalı (önceki kare dokusu).
+        // İlk karede içerik boş (WE'de de FBO sıfırla başlar).
+        for (var q = 0; q < pending.length; q++) {
+            var pb = pending[q]
+            var prod = fboItems[pb.name]
+            if (!prod) continue
+            bindSampler(pb.item, pb.eff, pb.index, prod)
+            var sn = pb.eff.samplerNames ? pb.eff.samplerNames[pb.index] : null
+            if (sn && pb.item[sn] && pb.item[sn].recursive !== undefined) pb.item[sn].recursive = true
+        }
+
         return finalItem
     }
 
     function rebuildLayerEffects() {
         uniformBindings = []
+        effectItems = []
         for (var i = layerEffectsHost.children.length - 1; i >= 0; i--) {
             layerEffectsHost.children[i].destroy()
         }
@@ -616,34 +717,39 @@ Item {
         }
 
         var previousEffect = null
+        var items = []
 
         for (var e = 0; e < effects.length; e++) {
             var eff = effects[e]
             var inputItem = (e === 0) ? firstSourceItem : previousEffect
+            items.push(null)
 
             if (eff.multiPass) {
+                // Çok-pass efekt kutusu kapatılamıyor: başlangıçta gizliyse hiç kurulmaz
+                if (eff.fxHidden) continue
                 // Çok-pass efekt (blur/godrays/shine vb.) — DÜZELTME: eskiden bu
                 // efektler main.cpp tarafında komple atlanıyordu, hiç render
                 // edilmiyordu. Şimdi gerçek bir alt render-graph olarak kuruluyor;
                 // dıştaki katman zinciri için tek bir "kutu" gibi davranır (girdi
                 // olarak inputItem'ı alır, çıktısı previousEffect olarak zincire
                 // devam eder).
-                var result = runMultiPassEffect(eff, "LayerEffect_" + layerIndex + "_" + e, inputItem)
-                if (result) previousEffect = result
+                var result = runMultiPassEffect(eff, "LayerEffect_" + layerIndex + "_" + e, layerRoot.fxOut(inputItem))
+                if (result) { previousEffect = result; items[e] = result }
                 continue
             }
 
             var newEffect = createEffectItem(eff, "LayerEffect_" + layerIndex + "_" + e)
             if (!newEffect) continue
-
-            if (eff.samplerNames && eff.samplerNames.length > 0) {
-                bindSampler(newEffect, eff, 0, inputItem)
-            }
+            newEffect.fxInput = inputItem
+            newEffect.fxEnabled = !eff.fxHidden
+            bindChainInput(newEffect, eff, inputItem)
 
             previousEffect = newEffect
+            items[e] = newEffect
         }
+        effectItems = items
 
-        layerOutput = previousEffect || firstSourceItem
+        layerOutput = layerRoot.fxOut(previousEffect) || firstSourceItem
 
         applyBackgroundBlend()
 
@@ -652,7 +758,8 @@ Item {
             var blend = layerBaseComponent.createObject(layerEffectsHost)
             if (blend) {
                 blend.additive = 1
-                blend.source.sourceItem = previousEffect
+                var lastFx = previousEffect
+                blend.source.sourceItem = Qt.binding(function() { return layerRoot.fxOut(lastFx) })
                 layerOutput = blend
             }
         }

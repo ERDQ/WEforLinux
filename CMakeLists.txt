@@ -36,6 +36,7 @@ add_executable(wallpaper-engine-studio
     we_scenescript.h
     we_scenescript.cpp
     we_frameclock.h
+    we_globalcursor.h
     we_performance.h
     we_performance.cpp
     we_audiotexture.h

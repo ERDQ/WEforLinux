@@ -3,6 +3,7 @@
 #include "we_audio.h"
 #include "we_media.h"
 #include "we_keyframes.h"
+#include "we_scenescript_base.h"
 #include <QJsonValue>
 #include <QVector2D>
 #include <QVector3D>
@@ -14,6 +15,10 @@
 #include <QVariantMap>
 #include <algorithm>
 #include <cmath>
+#include <QtMath>
+#include <QMatrix4x4>
+#include <functional>
+#include <climits>
 
 namespace {
 
@@ -23,48 +28,6 @@ namespace {
 const char *kPreamble = R"JS(
 var console = { log: function(){}, warn: function(){}, error: function(){} };
 function __num(v, d) { return (typeof v === 'number' && isFinite(v)) ? v : d; }
-class Vec2 {
-  constructor(x, y) {
-    if (x !== null && typeof x === 'object') { this.x = __num(x.x, 0); this.y = __num(x.y, 0); }
-    else if (y === undefined) { this.x = __num(x, 0); this.y = this.x; }
-    else { this.x = __num(x, 0); this.y = __num(y, 0); }
-  }
-  copy() { return new Vec2(this.x, this.y); }
-  add(v) { return typeof v === 'number' ? new Vec2(this.x + v, this.y + v) : new Vec2(this.x + v.x, this.y + v.y); }
-  subtract(v) { return typeof v === 'number' ? new Vec2(this.x - v, this.y - v) : new Vec2(this.x - v.x, this.y - v.y); }
-  multiply(v) { return typeof v === 'number' ? new Vec2(this.x * v, this.y * v) : new Vec2(this.x * v.x, this.y * v.y); }
-  divide(v) { return typeof v === 'number' ? new Vec2(this.x / v, this.y / v) : new Vec2(this.x / v.x, this.y / v.y); }
-  length() { return Math.sqrt(this.x * this.x + this.y * this.y); }
-  lengthSqr() { return this.x * this.x + this.y * this.y; }
-  normalize() { var l = this.length() || 1; return new Vec2(this.x / l, this.y / l); }
-  dot(v) { return this.x * v.x + this.y * v.y; }
-  mix(v, t) { return new Vec2(this.x + (v.x - this.x) * t, this.y + (v.y - this.y) * t); }
-  perpendicular() { return new Vec2(-this.y, this.x); }
-  toString() { return this.x + ' ' + this.y; }
-}
-class Vec3 {
-  constructor(x, y, z) {
-    if (x !== null && typeof x === 'object') { this.x = __num(x.x, 0); this.y = __num(x.y, 0); this.z = __num(x.z, 0); }
-    else if (y === undefined) { this.x = __num(x, 0); this.y = this.x; this.z = this.x; }
-    else { this.x = __num(x, 0); this.y = __num(y, 0); this.z = __num(z, 0); }
-  }
-  copy() { return new Vec3(this.x, this.y, this.z); }
-  add(v) { return typeof v === 'number' ? new Vec3(this.x + v, this.y + v, this.z + v) : new Vec3(this.x + v.x, this.y + v.y, this.z + __num(v.z, 0)); }
-  subtract(v) { return typeof v === 'number' ? new Vec3(this.x - v, this.y - v, this.z - v) : new Vec3(this.x - v.x, this.y - v.y, this.z - __num(v.z, 0)); }
-  multiply(v) { return typeof v === 'number' ? new Vec3(this.x * v, this.y * v, this.z * v) : new Vec3(this.x * v.x, this.y * v.y, this.z * __num(v.z, 1)); }
-  divide(v) { return typeof v === 'number' ? new Vec3(this.x / v, this.y / v, this.z / v) : new Vec3(this.x / v.x, this.y / v.y, this.z / __num(v.z, 1)); }
-  length() { return Math.sqrt(this.x * this.x + this.y * this.y + this.z * this.z); }
-  lengthSqr() { return this.x * this.x + this.y * this.y + this.z * this.z; }
-  normalize() { var l = this.length() || 1; return new Vec3(this.x / l, this.y / l, this.z / l); }
-  dot(v) { return this.x * v.x + this.y * v.y + this.z * v.z; }
-  cross(v) { return new Vec3(this.y * v.z - this.z * v.y, this.z * v.x - this.x * v.z, this.x * v.y - this.y * v.x); }
-  mix(v, t) { return new Vec3(this.x + (v.x - this.x) * t, this.y + (v.y - this.y) * t, this.z + (v.z - this.z) * t); }
-  toString() { return this.x + ' ' + this.y + ' ' + this.z; }
-}
-class Vec4 { constructor(x, y, z, w) { this.x = __num(x, 0); this.y = __num(y, this.x); this.z = __num(z, this.x); this.w = __num(w, this.x); } }
-// class bildirimleri global nesneye eklenmez; script'ler ayrı evaluate() çağrılarında çalıştığı için
-// açıkça global yap
-var __global = (function() { return this; })(); __global.Vec2 = Vec2; __global.Vec3 = Vec3; __global.Vec4 = Vec4;
 function __v3(a) { return a ? new Vec3(a[0], a[1], a[2]) : new Vec3(); }
 function __v2(a) { return a ? new Vec2(a[0], a[1]) : new Vec2(); }
 function __arr(v) { return (typeof v === 'number') ? [v, v, v] : [__num(v.x, 0), __num(v.y, 0), __num(v.z, 0)]; }
@@ -103,13 +66,19 @@ var engine = {
     var b = { resolution: n, left: new Array(n).fill(0), right: new Array(n).fill(0), average: new Array(n).fill(0) };
     __audioBuffers.push(b); __host.useAudio(); return b;
   },
-  setTimeout: function(f, ms) { __timers.push({ f: f, t: engine.runtime + (ms || 0) / 1000, r: 0 }); },
-  setInterval: function(f, ms) { __timers.push({ f: f, t: engine.runtime + (ms || 0) / 1000, r: (ms || 16) / 1000 }); },
-  openUserShortcut: function() {},
+  // WE: setTimeout/setInterval iptal fonksiyonu döndürür
+  setTimeout: function(f, ms) { var t = { f: f, t: engine.runtime + (ms || 0) / 1000, r: 0 }; __timers.push(t); return function() { __cancelTimer(t); }; },
+  setInterval: function(f, ms) { var t = { f: f, t: engine.runtime + (ms || 0) / 1000, r: (ms || 16) / 1000 }; __timers.push(t); return function() { __cancelTimer(t); }; },
+  openUserShortcut: function() { return false; },
+  isRunningInEditor: function() { return false; }, isScreensaver: function() { return false; },
+  screenResolution: new Vec2(1920, 1080), canvasSize: new Vec2(1920, 1080),
+  isPortrait: function() { return engine.screenResolution.y > engine.screenResolution.x; },
+  isLandscape: function() { return engine.screenResolution.x >= engine.screenResolution.y; },
   // WE: engine.registerAsset(yol) -> thisScene.createLayer(...) için varlık tutamacı; yol yeterli
   registerAsset: function(p) { return p; }
 };
 var __timers = [];
+function __cancelTimer(t) { var i = __timers.indexOf(t); if (i >= 0) __timers.splice(i, 1); }
 // WE SceneScript localStorage: get/set/delete/clear, konum (LOCATION_GLOBAL/LOCATION_SCREEN) parametresi
 // yok sayılır. Bellek içi; oturum boyunca saklanır.
 var localStorage = (function() {
@@ -157,9 +126,174 @@ function __makeLayer(id) {
   // Kabul edilen ama henüz uygulanmayan özellikler
   var extra = { parallaxDepth: new Vec2(1, 1), alignment: 'center', perspective: false };
   Object.keys(extra).forEach(function(p) { var v = extra[p]; Object.defineProperty(L, p, { get: function() { return v; }, set: function(n) { v = n; } }); });
-  L.getTextureAnimation = function() { return { play: function() {}, pause: function() {}, stop: function() {}, setFrame: function() {}, frameCount: 1 }; };
-  L.getAnimation = function() { return null; };
+  L.getTextureAnimation = function() { return __texAnim(id); };
+  // WE getEffect sahnede TANIMLI tüm efektleri görür; bizde çözülemeyen/atlanan efektler (desteklenmeyen
+  // shader vb.) katman listesinde yok. Tanımlı ama çözülmemiş efekt için durum tutan bir taslak döner
+  // (3055533383: getEffect('Spotlight').getMaterial() undefined'a çağrılıyordu).
+  L.getEffectCount = function() { return Math.max(__host.effectCount(id), __declFx(id).length); };
+  L.getEffect = function(n) {
+    var cnt = __host.effectCount(id), decl = __declFx(id);
+    if (typeof n === 'number') {
+      if (decl.length === cnt || n >= decl.length) return (n >= 0 && n < cnt) ? __makeEffect(id, n) : undefined;
+      var dn = decl[n] && decl[n].name;
+      var ri = dn ? __host.effectIndex(id, String(dn)) : -1;
+      return ri >= 0 ? __makeEffect(id, ri) : (decl[n] ? __fxStub(id, 'n' + n, dn || '') : undefined);
+    }
+    var i = __host.effectIndex(id, String(n));
+    if (i >= 0 && i < cnt) return __makeEffect(id, i);
+    for (var k = 0; k < decl.length; ++k)
+      if (decl[k] && String(decl[k].name) === String(n)) return __fxStub(id, 'n' + k, String(n));
+    return undefined;
+  };
+  L.getAnimation = function() { return __animStub(); };
+  __addHierarchy(L, function() { return __state(id).objId; });
+  __addTypeStubs(L);
   return L;
+}
+// Katman türüne özgü (ses, partikül, video, puppet, model) API: henüz denetlenmeyen kısımlar etkisiz vekil.
+// WE'de bu metotlar her ILayer'da var; yoksa script'in geri kalanı (shared, diğer katmanlar) hiç çalışmıyor.
+function __addTypeStubs(L) {
+  var stub = {
+    play: function() {}, stop: function() {}, pause: function() {}, isPlaying: function() { return false; },
+    emitParticles: function() {},
+    getVideoTexture: function() {
+      return { duration: 0, rate: 1, loop: true, play: function() {}, pause: function() {}, stop: function() {},
+               isPlaying: function() { return false; }, getCurrentTime: function() { return 0; },
+               setCurrentTime: function() {}, addEndedCallback: function() {} };
+    },
+    getAnimationLayerCount: function() { return 0; },
+    getAnimationLayer: function() { return __animStub(); },
+    createAnimationLayer: function() { return __animStub(); },
+    playSingleAnimation: function() { return __animStub(); },
+    destroyAnimationLayer: function() { return true; },
+    getBoneCount: function() { return 0; }, getBoneIndex: function() { return -1; },
+    getBoneParentIndex: function() { return -1; },
+    getBoneTransform: function() { return new Mat4(); }, setBoneTransform: function() {},
+    getLocalBoneTransform: function() { return new Mat4(); }, setLocalBoneTransform: function() {},
+    getLocalBoneAngles: function() { return new Vec3(); }, setLocalBoneAngles: function() {},
+    getLocalBoneOrigin: function() { return new Vec3(); }, setLocalBoneOrigin: function() {},
+    applyBonePhysicsImpulse: function() {}, resetBonePhysicsSimulation: function() {},
+    getBlendShapeIndex: function() { return -1; }, getBlendShapeWeight: function() { return 0; },
+    setBlendShapeWeight: function() {},
+    getAttachmentMatrix: function() { return new Mat4(); }, getAttachmentOrigin: function() { return new Vec3(); },
+    getAttachmentAngles: function() { return new Vec3(); },
+    rotateObjectSpace: function() {}, lookAt: function() {}, lookAtYaw: function() {}
+  };
+  for (var k in stub) if (!(k in L)) L[k] = stub[k];
+  if (!('volume' in L)) L.volume = 1;
+  if (!('instance' in L)) L.instance = { alpha: 1, size: 1, count: 1, speed: 1, lifetime: 1, rate: 1, brightness: 1,
+                                         colorn: new Vec3(1), controlpoint: [] };
+}
+// IEffect / IMaterial: görünürlük ve materyal değerleri (QML SceneLayerDelegate.setEffectVisible/Material)
+function __fxValue(v) {
+  if (v instanceof Vec4) return [v.x, v.y, v.z, v.w];
+  if (v instanceof Vec3) return [v.x, v.y, v.z];
+  if (v instanceof Vec2) return [v.x, v.y];
+  return v;
+}
+function __makeMaterial(id, i) {
+  var cache = {};
+  return new Proxy(cache, {
+    get: function(t, k) { return t[k]; },
+    set: function(t, k, v) { t[k] = v; __host.setEffectMaterial(id, i, String(k), __fxValue(v)); return true; }
+  });
+}
+// Sahnede tanımlı efektler (scene.json obje "effects"; ad ve dosya)
+function __declFx(id) {
+  var o = __objById(__state(id).objId);
+  return (o && o.config && o.config.effects) ? o.config.effects : [];
+}
+var __fxStubs = {};
+function __fxStub(id, key, name) {
+  var k = id + ':' + key;
+  if (__fxStubs[k]) return __fxStubs[k];
+  var mat = {}, vis = true;
+  var E = {
+    getMaterial: function() { return mat; }, getMaterialCount: function() { return 1; },
+    setMaterialProperty: function(p, v) { mat[p] = v; }, executeMaterialFunction: function() {},
+    getAnimation: function() { return __animStub(); }, name: name
+  };
+  Object.defineProperty(E, 'visible', { get: function() { return vis; }, set: function(v) { vis = !!v; } });
+  return (__fxStubs[k] = E);
+}
+function __makeEffect(id, i) {
+  var mat = null;
+  var E = {
+    getMaterial: function() { if (!mat) mat = __makeMaterial(id, i); return mat; },
+    getMaterialCount: function() { return 1; },
+    setMaterialProperty: function(k, v) { E.getMaterial()[k] = v; },
+    executeMaterialFunction: function() {},
+    getAnimation: function() { return __animStub(); }
+  };
+  Object.defineProperty(E, 'visible', { get: function() { return __host.effectVisible(id, i); },
+                                        set: function(v) { __host.setEffectVisible(id, i, !!v); } });
+  Object.defineProperty(E, 'name', { get: function() { return __host.effectName(id, i); } });
+  return E;
+}
+// ITextureAnimation (sprite sheet / GIF katmanı): durum C++'ta (WeSceneScripts::texAnim)
+function __texAnim(id) {
+  var A = {
+    play: function() { __host.texAnim(id, 'play'); }, pause: function() { __host.texAnim(id, 'pause'); },
+    stop: function() { __host.texAnim(id, 'stop'); }, join: function() { __host.texAnim(id, 'join'); },
+    isPlaying: function() { return __host.texAnim(id, 'isPlaying') !== 0; },
+    getFrame: function() { return __host.texAnim(id, 'getFrame'); },
+    setFrame: function(f) { __host.texAnim(id, 'setFrame', Number(f) || 0); }
+  };
+  Object.defineProperty(A, 'frameCount', { get: function() { return __host.texAnim(id, 'frameCount'); } });
+  Object.defineProperty(A, 'duration', { get: function() { return __host.texAnim(id, 'duration'); } });
+  Object.defineProperty(A, 'rate', { get: function() { return __host.texAnim(id, 'getRate'); },
+                                     set: function(v) { __host.texAnim(id, 'setRate', Number(v)); } });
+  return A;
+}
+// IAnimation (keyframe/puppet animasyonu) — henüz denetlenmiyor; çağrılar çökmesin diye etkisiz vekil.
+function __animStub() {
+  return { fps: 0, frameCount: 1, duration: 0, name: '', rate: 1, blend: 1, visible: true,
+           play: function() {}, pause: function() {}, stop: function() {}, isPlaying: function() { return false; },
+           getFrame: function() { return 0; }, setFrame: function() {}, addEndedCallback: function() {} };
+}
+// ---- Obje hiyerarşisi (scene.json objects: id, parent, yerel dönüşüm). getParent/getChildren katmansa
+// gerçek katmanı, değilse (gruplar) durağan değerli bir vekili döndürür.
+var __sceneObjects = [];
+function __objById(oid) { for (var i = 0; i < __sceneObjects.length; ++i) if (__sceneObjects[i].id === oid) return __sceneObjects[i]; return null; }
+function __layerOfObj(oid) { for (var i = 0; i < __host.layerCount(); ++i) if (__state(i).objId === oid) return i; return -1; }
+function __node(oid) {
+  if (oid === undefined || oid < 0) return undefined;
+  var li = __layerOfObj(oid);
+  if (li >= 0) return __makeLayer(li);
+  var o = __objById(oid);
+  if (!o) return undefined;
+  var N = { name: o.name, visible: o.visible, alpha: 1, color: new Vec3(1),
+            parallaxDepth: new Vec2(1, 1), __orig: o.origin, __scale: o.scale,
+            __ang: [o.angles[0] * __R2D, o.angles[1] * __R2D, o.angles[2] * __R2D] };
+  Object.defineProperty(N, 'origin', { get: function() { return __v3(N.__orig); }, set: function(v) { N.__orig = __arr(v); } });
+  Object.defineProperty(N, 'scale', { get: function() { return __v3(N.__scale); }, set: function(v) { N.__scale = __arr(v); } });
+  Object.defineProperty(N, 'angles', { get: function() { return __v3(N.__ang); }, set: function(v) { N.__ang = __arr(v); } });
+  N.getAnimation = function() { return __animStub(); };
+  N.getTextureAnimation = function() { return __animStub(); };
+  __addHierarchy(N, function() { return oid; });
+  __addTypeStubs(N);
+  return N;
+}
+// WE yerel dönüşüm: T(origin) · Rz · Ry · Rx · S (açılar derece); dünya = ebeveyn · yerel.
+function __localMatrix(n) {
+  var a = n.angles;
+  return Mat4.fromTranslation(n.origin).rotate(a.z, new Vec3(0, 0, 1)).rotate(a.y, new Vec3(0, 1, 0))
+             .rotate(a.x, new Vec3(1, 0, 0)).scale(n.scale);
+}
+function __addHierarchy(n, oidFn) {
+  n.getParent = function() { var o = __objById(oidFn()); return o ? __node(o.parent) : undefined; };
+  n.getChildren = function() {
+    var oid = oidFn(), r = [];
+    for (var i = 0; i < __sceneObjects.length; ++i) if (__sceneObjects[i].parent === oid && oid >= 0) { var c = __node(__sceneObjects[i].id); if (c) r.push(c); }
+    return r;
+  };
+  n.getTransformMatrix = function() {
+    var m = __localMatrix(n), p = n.getParent(), guard = 0;
+    while (p && guard++ < 32) { m = __localMatrix(p).multiply(m); p = p.getParent(); }
+    return m;
+  };
+  n.setParent = function() {};
+  n.getAttachmentIndex = function() { return -1; };
 }
 function __makeScene(info) {
   return {
@@ -168,7 +302,30 @@ function __makeScene(info) {
       return l && l.__id !== undefined ? __host.layerIndex(l.__id) : -1;
     },
     sortLayer: function(l, i) { if (l && l.__id !== undefined) __host.sortLayer(l.__id, i); },
-    createLayer: function(path) { return __makeLayer(__host.createLayer(String(path), info.wid || '')); },
+    // WE createLayer(yapılandırma): metin (model yolu) ya da nesne (getInitialLayerConfig çıktısı gibi:
+    // image + origin/scale/angles/name/visible/alpha). Nesnede yalnız görsel modeli ve dönüşüm uygulanır.
+    createLayer: function(cfg) {
+      if (cfg && typeof cfg === 'object') {
+        var model = cfg.image || cfg.model || cfg.particle || '';
+        if (typeof model === 'object') model = model.value || '';
+        var L = __makeLayer(__host.createLayer(String(model), info.wid || ''));
+        if (!L) return L;
+        var vec = function(v) { if (v && typeof v === 'object' && v.value !== undefined) v = v.value; return (typeof v === 'string') ? new Vec3(v) : v; };
+        ['origin', 'scale', 'angles'].forEach(function(k) {
+          if (cfg[k] === undefined) return;
+          var raw = cfg[k], v = vec(raw);
+          // Sahne yapılandırmasındaki açılar metin ve radyan; Vec3 verilmişse script açısı (derece)
+          var sceneText = (typeof raw === 'string') || (raw && typeof raw === 'object' && typeof raw.value === 'string');
+          if (k === 'angles' && sceneText) v = v.multiply(__R2D);
+          L[k] = v;
+        });
+        if (cfg.name !== undefined) L.name = String(cfg.name);
+        if (cfg.alpha !== undefined) L.alpha = Number(vec(cfg.alpha));
+        if (cfg.visible !== undefined) { var vv = cfg.visible; if (vv && typeof vv === 'object') vv = vv.value; L.visible = vv !== false; }
+        return L;
+      }
+      return __makeLayer(__host.createLayer(String(cfg), info.wid || ''));
+    },
     getLayer: function(name) {
       var id = typeof name === 'number' ? name : __host.findLayer(String(name));
       if (id >= 0) return __makeLayer(id);
@@ -180,23 +337,38 @@ function __makeScene(info) {
                isPlaying: function() { return false; }, getTextureAnimation: function() { return null; } };
     },
     getLayerCount: function() { return __host.layerCount(); },
+    // WE: objenin sahnedeki ilk yapılandırması (scene.json obje nesnesi; değiştirilebilir kopya)
+    getInitialLayerConfig: function(l) {
+      var oid = -1;
+      if (l && l.__id !== undefined) oid = __state(l.__id).objId;
+      else if (typeof l === 'number') oid = __state(l).objId;
+      else if (typeof l === 'string') { var i = __host.findLayer(l); if (i >= 0) oid = __state(i).objId; }
+      var o = __objById(oid);
+      return o && o.config ? JSON.parse(JSON.stringify(o.config)) : undefined;
+    },
+    getLayerByID: function(sid) { var i = __layerOfObj(Number(sid)); return i >= 0 ? __makeLayer(i) : undefined; },
+    getAnimation: function() { return __animStub(); },
     enumerateLayers: function() { var a = []; for (var i = 0; i < __host.layerCount(); ++i) a.push(__makeLayer(i)); return a; },
     destroyLayer: function(l) { if (l && l.__id !== undefined) __host.setProp(l.__id, 'visible', false); }
   };
 }
+// WE createScriptProperties kuralları: her add* değeri options.value'dur; addCombo'da ise HER ZAMAN ilk
+// seçeneğin değeri (options.value yok sayılır). Sahnedeki kayıtlı değerler yalnız script'in tanımladığı
+// anahtarlara yazılır; varsayılan Vec3 ise kayıtlı değer ("r g b" metni) Vec3'e çevrilir, değilse olduğu gibi.
 function __makeProps(overrides) {
   var props = {}; var b = {};
-  function add(o) {
-    if (o && o.name !== undefined) {
-      var v = o.value;
-      if (v === undefined && o.options && o.options.length) v = o.options[0].value;
-      if (typeof v === 'string' && /^-?[\d.]+( -?[\d.]+){2}$/.test(v.trim())) { var p = v.trim().split(/\s+/).map(Number); v = new Vec3(p[0], p[1], p[2]); }
-      props[o.name] = v;
+  function add(o) { if (o && o.name !== undefined) props[o.name] = o.value; return b; }
+  ['addCheckbox', 'addSlider', 'addText', 'addColor', 'addFile', 'addTextInput', 'addDirectory'].forEach(function(n) { b[n] = add; });
+  b.addCombo = function(o) { if (o && o.name !== undefined) props[o.name] = (o.options && o.options.length) ? o.options[0].value : undefined; return b; };
+  b.finish = function() {
+    for (var k in overrides) {
+      var v = overrides[k];
+      if (v === null || v === undefined || !Object.prototype.hasOwnProperty.call(props, k)) continue;
+      if (props[k] instanceof Vec3) v = Array.isArray(v) ? new Vec3(v[0], v[1], v[2]) : new Vec3(v);
+      props[k] = v;
     }
-    return b;
-  }
-  ['addCheckbox', 'addSlider', 'addText', 'addCombo', 'addColor', 'addFile', 'addTextInput', 'addDirectory'].forEach(function(n) { b[n] = add; });
-  b.finish = function() { for (var k in overrides) { var v = overrides[k]; if (v !== null && v !== undefined) props[k] = v; } return props; };
+    return props;
+  };
   return b;
 }
 )JS";
@@ -204,10 +376,10 @@ function __makeProps(overrides) {
 // ES modül sözdizimini fonksiyon kapsamına uygun düz koda çevirir
 QString toFunctionBody(QString s) {
     static const QRegularExpression starImport(R"(^\s*import\s+\*\s+as\s+(\w+)\s+from\s+['"]([^'"]+)['"]\s*;?)",
-                                               QRegularExpression::MultilineOption);
+                                               QRegularExpression::MultilineOption | QRegularExpression::UseUnicodePropertiesOption);
     s.replace(starImport, "var \\1 = __modules['\\2'] || {};");
     static const QRegularExpression namedImport(R"(^\s*import\s*\{([^}]*)\}\s*from\s+['"]([^'"]+)['"]\s*;?)",
-                                                QRegularExpression::MultilineOption);
+                                                QRegularExpression::MultilineOption | QRegularExpression::UseUnicodePropertiesOption);
     QRegularExpressionMatch m;
     while ((m = namedImport.match(s)).hasMatch()) {
         QString repl;
@@ -219,10 +391,15 @@ QString toFunctionBody(QString s) {
         }
         s.replace(m.capturedStart(), m.capturedLength(), repl);
     }
-    static const QRegularExpression otherImport(R"(^\s*import\b[^\n]*$)", QRegularExpression::MultilineOption);
+    static const QRegularExpression otherImport(R"(^\s*import\b[^\n]*$)", QRegularExpression::MultilineOption | QRegularExpression::UseUnicodePropertiesOption);
     s.replace(otherImport, QString());
-    static const QRegularExpression exportKw(R"(\bexport\s+(?=(let|var|const|function|class|async)\b))");
+    // \s Unicode kipte: JS bölünmez boşluğu (U+00A0) da boşluk sayar (ör. "export\u00a0var", 3543723414)
+    static const QRegularExpression exportKw(R"(\bexport\s+(?=(let|var|const|function|class|async)\b))",
+                                             QRegularExpression::UseUnicodePropertiesOption);
     s.replace(exportKw, QString());
+    // ES2019 parametresiz catch ("catch {"): Qt'nin JS motoru desteklemiyor
+    static const QRegularExpression bareCatch(R"(\bcatch\s*\{)", QRegularExpression::UseUnicodePropertiesOption);
+    s.replace(bareCatch, QStringLiteral("catch (__unusedErr) {"));
     return s;
 }
 
@@ -289,11 +466,17 @@ void WeSceneScripts::clear() {
     m_anims.clear();
     m_layers.clear();
     m_state.clear();
+    m_parentOf.clear();
+    m_layerOfObj.clear();
+    m_objOrder.clear();
+    m_hierDirty = false;
     m_started = false;
     m_runtime = 0;
     m_sortCounter = 0;
     m_engine = std::make_unique<QJSEngine>();
     m_engine->globalObject().setProperty("__host", m_engine->newQObject(this));
+    const QJSValue base = m_engine->evaluate(QString::fromUtf8(kSceneScriptBaseJs), "scenescript-base");
+    if (base.isError()) qWarning().noquote() << "[SCENESCRIPT] taban sınıf hatası:" << base.toString();
     const QJSValue r = m_engine->evaluate(QString::fromUtf8(kPreamble), "scenescript-preamble");
     if (r.isError()) qWarning().noquote() << "[SCENESCRIPT] önsöz hatası:" << r.toString();
 }
@@ -311,22 +494,35 @@ int WeSceneScripts::addLayer(QObject *item) {
         const QVariantMap g = ld.value("geom").toMap();
         st.props["origin"] = toList3(g.value("origin"), {0.0, 0.0, 0.0});
         st.props["scale"] = toList3(g.value("scale"), {1.0, 1.0, 1.0});
-        st.props["angles"] = toList3(g.value("angles"), {0.0, 0.0, 0.0});
+        // WE: sahne JSON'unda açılar radyan, SceneScript'te (thisLayer.angles, update(value)) derece.
+        QVariantList an = toList3(g.value("angles"), {0.0, 0.0, 0.0});
+        for (QVariant &x : an) x = qRadiansToDegrees(x.toDouble());
+        st.props["angles"] = an;
+        st.props["objId"] = g.value("objId", -1.0);
         st.props["color"] = toList3(ld.value("tint"), {1.0, 1.0, 1.0});
         st.props["size"] = g.value("size").toList().size() >= 2 ? g.value("size") : QVariant(QVariantList{1.0, 1.0});
         st.props["alpha"] = ld.value("alpha", 1.0).toDouble();
         st.props["visible"] = !ld.value("scriptHidden").toBool();
         st.props["name"] = ld.value("name");
         st.props["text"] = ld.value("text");
+        for (const QVariant &fv : ld.value("spriteFrames").toList()) {
+            const QVariantList f = fv.toList();
+            const double d = f.size() > 4 ? std::max(0.0, f[4].toDouble()) : 0.0;
+            st.tex.durations.push_back(d);
+            st.tex.total += d;
+        }
     }
     m_state.push_back(st);
     return int(m_layers.size() - 1);
 }
 
 void WeSceneScripts::addAnimation(QObject *item, const QString &property, const QVariantMap &data) {
+    addAnimationTo(addLayer(item), property, data);
+}
+
+void WeSceneScripts::addAnimationTo(int id, const QString &property, const QVariantMap &data) {
     auto an = std::make_shared<WeKeyframes::Animation>(WeKeyframes::parse(QJsonValue::fromVariant(data)));
     if (!an->valid()) return;
-    const int id = addLayer(item);
     QVariantList base;
     const QVariant stored = data.value("value");
     if (stored.typeId() == QMetaType::QString) for (const QString &x : stored.toString().split(' ', Qt::SkipEmptyParts)) base << x.toDouble();
@@ -351,7 +547,8 @@ void WeSceneScripts::setUniform(QObject *o, const QString &name, const QString &
     else o->setProperty(name.toUtf8(), double(c(0)));
 }
 
-void WeSceneScripts::addUniformBinding(QObject *effectItem, const QString &uniform, const QString &type, const QVariantMap &data) {
+void WeSceneScripts::addUniformBinding(QObject *effectItem, const QString &uniform, const QString &type, const QVariantMap &data,
+                                       QObject *ownerLayer) {
     if (!effectItem) return;
     if (data.contains("animation")) {
         auto an = std::make_shared<WeKeyframes::Animation>(WeKeyframes::parse(QJsonValue::fromVariant(data.value("animation"))));
@@ -366,13 +563,139 @@ void WeSceneScripts::addUniformBinding(QObject *effectItem, const QString &unifo
         m_anims.push_back(a);
         return;
     }
-    // Script: katman script'leriyle aynı sarmalayıcı; thisLayer yok (efekt değeri)
+    // Script: katman script'leriyle aynı sarmalayıcı. WE: efekt script'inde thisLayer efektin sahibi katman.
     const int before = int(m_scripts.size());
-    addScript(nullptr, uniform, data.value("script").toString(), data.value("scriptProps").toMap());
+    m_addingEffect = true;
+    addScript(ownerLayer, uniform, data.value("script").toString(), data.value("scriptProps").toMap());
+    m_addingEffect = false;
     if (int(m_scripts.size()) > before) {
         m_scripts.back().target = effectItem;
         m_scripts.back().uniformType = type;
     }
+}
+
+void WeSceneScripts::setSceneObjects(const QVariantList &objects) {
+    if (!m_engine) return;
+    m_engine->globalObject().setProperty("__sceneObjects", m_engine->toScriptValue(objects));
+    m_parentOf.clear();
+    m_layerOfObj.clear();
+    m_objOrder.clear();
+    for (int i = 0; i < objects.size(); ++i) m_objOrder.insert(qint64(objects[i].toMap().value("id").toDouble()), i);
+    for (size_t i = 0; i < m_state.size(); ++i) {
+        const double oid = m_state[i].props.value("objId", -1.0).toDouble();
+        if (oid >= 0) m_layerOfObj.insert(qint64(oid), int(i));
+    }
+    for (const QVariant &ov : objects) {
+        const QVariantMap o = ov.toMap();
+        const qint64 oid = qint64(o.value("id").toDouble());
+        const double par = o.value("parent", -1.0).toDouble();
+        if (par >= 0) m_parentOf.insert(oid, qint64(par));
+        if (m_layerOfObj.contains(oid)) continue;
+        // Katman olarak çizilmeyen obje (grup, ses...): sanal katman. Script'leri ve animasyonları çalışır,
+        // değerleri çocuk katmanların dünya dönüşümüne yansır (propagateHierarchy).
+        LayerState st;
+        st.props["origin"] = toList3(o.value("origin"), {0.0, 0.0, 0.0});
+        st.props["scale"] = toList3(o.value("scale"), {1.0, 1.0, 1.0});
+        QVariantList an = toList3(o.value("angles"), {0.0, 0.0, 0.0});
+        for (QVariant &x : an) x = qRadiansToDegrees(x.toDouble());
+        st.props["angles"] = an;
+        st.props["color"] = QVariantList{1.0, 1.0, 1.0};
+        st.props["size"] = QVariantList{0.0, 0.0};
+        st.props["alpha"] = 1.0;
+        st.props["visible"] = o.value("visible", true).toBool();
+        st.props["name"] = o.value("name");
+        st.props["objId"] = double(oid);
+        m_layers.push_back(nullptr);
+        m_state.push_back(st);
+        const int id = int(m_layers.size() - 1);
+        m_layerOfObj.insert(oid, id);
+        for (const QVariant &sv : o.value("scripts").toList()) {
+            const QVariantMap sc = sv.toMap();
+            addScriptTo(id, sc.value("property").toString(), sc.value("script").toString(), sc.value("scriptProps").toMap());
+        }
+        for (const QVariant &av : o.value("animations").toList()) {
+            const QVariantMap a = av.toMap();
+            addAnimationTo(id, a.value("property").toString(), a.value("data").toMap());
+        }
+    }
+    m_hierDirty = true;
+}
+
+// Katman durumundan yerel matris: T(origin) · Rz · Ry · Rx · S (açılar derece) — WE / SceneGeom ile aynı.
+static QMatrix4x4 localFromState(const QVariantMap &p) {
+    const QVariantList o = p.value("origin").toList(), sc = p.value("scale").toList(), an = p.value("angles").toList();
+    QMatrix4x4 m;
+    if (o.size() >= 3) m.translate(o[0].toFloat(), o[1].toFloat(), o[2].toFloat());
+    if (an.size() >= 3) { m.rotate(an[2].toFloat(), 0, 0, 1); m.rotate(an[1].toFloat(), 0, 1, 0); m.rotate(an[0].toFloat(), 1, 0, 0); }
+    if (sc.size() >= 3) m.scale(sc[0].toFloat(), sc[1].toFloat(), sc[2].toFloat());
+    return m;
+}
+
+// Script/animasyon bir atanın dönüşümünü değiştirdiyse çocuk katmanlara canlı ebeveyn matrisini
+// (2B afin a b c d tx ty) "scriptParentWorld" olarak ver. Hiç değişmeyen zincire dokunulmaz (QML
+// durağan yerleşimi kullanmaya devam eder).
+void WeSceneScripts::propagateHierarchy() {
+    if (!m_hierDirty || m_parentOf.isEmpty()) return;
+    m_hierDirty = false;
+    QHash<qint64, QMatrix4x4> memo;
+    QHash<qint64, bool> touched;
+    std::function<bool(qint64, int)> chainTouched = [&](qint64 oid, int depth) -> bool {
+        auto t = touched.constFind(oid);
+        if (t != touched.constEnd()) return t.value();
+        const int li = m_layerOfObj.value(oid, -1);
+        bool r = li >= 0 && (m_state[size_t(li)].written.contains("origin") || m_state[size_t(li)].written.contains("scale")
+                             || m_state[size_t(li)].written.contains("angles"));
+        if (!r && depth < 32 && m_parentOf.contains(oid)) r = chainTouched(m_parentOf.value(oid), depth + 1);
+        touched.insert(oid, r);
+        return r;
+    };
+    std::function<QMatrix4x4(qint64, int)> world = [&](qint64 oid, int depth) -> QMatrix4x4 {
+        auto it = memo.constFind(oid);
+        if (it != memo.constEnd()) return it.value();
+        const int li = m_layerOfObj.value(oid, -1);
+        QMatrix4x4 m = li >= 0 ? localFromState(m_state[size_t(li)].props) : QMatrix4x4();
+        if (depth < 32 && m_parentOf.contains(oid)) m = world(m_parentOf.value(oid), depth + 1) * m;
+        memo.insert(oid, m);
+        return m;
+    };
+    // Görünürlük ebeveynden miras: gizli bir atanın çocukları da çizilmez (Katana Girl'ün vinil paneli:
+    // yalnız "Vinyl Shadow" grubunun visible'ı script'e bağlı, çocuklar onunla gizlenip açılıyor).
+    QHash<qint64, bool> hiddenMemo;
+    std::function<bool(qint64, int)> hidden = [&](qint64 oid, int depth) -> bool {
+        auto h = hiddenMemo.constFind(oid);
+        if (h != hiddenMemo.constEnd()) return h.value();
+        const int li = m_layerOfObj.value(oid, -1);
+        bool r = li >= 0 && !m_state[size_t(li)].props.value("visible", true).toBool();
+        if (!r && depth < 32 && m_parentOf.contains(oid)) r = hidden(m_parentOf.value(oid), depth + 1);
+        hiddenMemo.insert(oid, r);
+        return r;
+    };
+    for (size_t i = 0; i < m_layers.size(); ++i) {
+        QObject *o = m_layers[i];
+        if (!o) continue;
+        const double oidD = m_state[i].props.value("objId", -1.0).toDouble();
+        if (oidD < 0) continue;
+        const qint64 oid = qint64(oidD);
+        auto pit = m_parentOf.constFind(oid);
+        if (pit == m_parentOf.constEnd()) continue;
+        const bool ph = hidden(pit.value(), 0);
+        if (o->property("scriptParentHidden").toBool() != ph) o->setProperty("scriptParentHidden", ph);
+        if (!chainTouched(pit.value(), 0)) continue;
+        const QMatrix4x4 pm = world(pit.value(), 0);
+        const QVariantList pw{double(pm(0, 0)), double(pm(1, 0)), double(pm(0, 1)), double(pm(1, 1)), double(pm(0, 3)), double(pm(1, 3))};
+        const QVariantList prev = o->property("scriptParentWorld").toList();
+        bool same = prev.size() == 6;
+        for (int k = 0; same && k < 6; ++k) same = std::abs(prev[k].toDouble() - pw[k].toDouble()) < 1e-6;
+        if (!same) o->setProperty("scriptParentWorld", pw);
+    }
+}
+
+void WeSceneScripts::setResolution(double screenW, double screenH, double canvasW, double canvasH) {
+    if (!m_engine) return;
+    QJSValue eng = m_engine->globalObject().property("engine");
+    const QJSValue vec2 = m_engine->globalObject().property("Vec2");
+    eng.setProperty("screenResolution", vec2.callAsConstructor({QJSValue(screenW), QJSValue(screenH)}));
+    eng.setProperty("canvasSize", vec2.callAsConstructor({QJSValue(canvasW), QJSValue(canvasH)}));
 }
 
 void WeSceneScripts::setCursor(double wx, double wy, double sx, double sy) {
@@ -403,12 +726,14 @@ void WeSceneScripts::cursorEvent(const QString &name, double wx, double wy, doub
 }
 
 QVariant WeSceneScripts::scriptValueOf(const Script &s) const {
+    if (s.fxIndex >= 0) return effectVisible(s.layerId, s.fxIndex);
     if (s.target) return uniformToList(s.target->property(s.property.toUtf8()));
     return getProp(s.layerId, s.property);
 }
 
 void WeSceneScripts::applyScriptResult(Script &s, const QJSValue &r) {
     if (r.isUndefined() || r.isNull()) return;
+    if (s.fxIndex >= 0) { setEffectVisible(s.layerId, s.fxIndex, r.toBool()); return; }
     QVariantList v;
     if (r.isObject() && r.hasProperty("x")) {
         v = {r.property("x").toNumber(), r.property("y").toNumber(), r.hasProperty("z") ? r.property("z").toNumber() : 0.0};
@@ -422,14 +747,20 @@ void WeSceneScripts::applyScriptResult(Script &s, const QJSValue &r) {
 }
 
 void WeSceneScripts::addScript(QObject *item, const QString &property, const QString &script, const QVariantMap &scriptProps) {
-    const int id = item ? addLayer(item) : -1;
+    addScriptTo(item ? addLayer(item) : -1, property, script, scriptProps);
+}
+
+void WeSceneScripts::addScriptTo(int id, const QString &property, const QString &script, const QVariantMap &scriptProps) {
+    const QString label = getProp(id, "name").toString();
     const QString wrapped =
         "(function(__layerId, __props, __info) {\n"
         "  var thisLayer = __makeLayer(__layerId);\n"
         "  var thisScene = __makeScene(__info);\n"
         // Efekt script'leri için WE'nin "thisObject"i (efekt): getMaterial(i) materyal vekili döner.
         // [EKSİK] materyal alanlarına yapılan atamalar henüz shader uniform'una bağlanmıyor; çökmemesi için kabul edilir.
-        "  var thisObject = { visible: true, getMaterial: function(i) { return {}; } };\n"
+        "  var thisObject = (__info.fxIndex >= 0) ? __makeEffect(__layerId, __info.fxIndex) : (!__info.effect && thisLayer) || { visible: true, getMaterial: function(i) { return {}; }, getMaterialCount: function() { return 0; },\n"
+        "                                  setMaterialProperty: function() {}, executeMaterialFunction: function() {}, getAnimation: function() { return __animStub(); } };\n"
+        // WE: katman script'inde thisObject = script'in bağlı olduğu obje (katman)
         "  var createScriptProperties = function() { return __makeProps(__props); };\n"
         + toFunctionBody(script) +
         "\n  __info.wid = (typeof __workshopId !== 'undefined') ? String(__workshopId) : '';\n"
@@ -441,17 +772,22 @@ void WeSceneScripts::addScript(QObject *item, const QString &property, const QSt
         "           cursorDown: __f('cursorDown'), cursorUp: __f('cursorUp'), cursorClick: __f('cursorClick'),\n"
         "           cursorMove: __f('cursorMove'), applyUserProperties: __f('applyUserProperties') };\n"
         "})";
-    QJSValue fn = m_engine->evaluate(wrapped, QString("scenescript:%1:%2").arg(item ? item->property("objectName").toString() : QString(), property));
+    QJSValue fn = m_engine->evaluate(wrapped, QString("scenescript:%1:%2").arg(label, property));
     Script s;
     s.layerId = id;
+    s.fxIndex = m_addingFxIndex;
     s.property = property;
     if (fn.isError() || !fn.isCallable()) {
-        qWarning().noquote() << "[SCENESCRIPT] derlenemedi (" << property << "):" << fn.toString();
+        qWarning().noquote() << "[SCENESCRIPT] derlenemedi (" << label << property << "):" << fn.toString()
+                             << "satır" << fn.property("lineNumber").toInt();
+        if (qEnvironmentVariableIsSet("WE_SCRIPT_DUMP")) qWarning().noquote() << wrapped;
         s.failed = true;
         m_scripts.push_back(s);
         return;
     }
     QJSValue info = m_engine->newObject();
+    info.setProperty("effect", m_addingEffect);   // efekt script'inde thisObject = efekt, thisLayer = sahibi katman
+    info.setProperty("fxIndex", m_addingFxIndex);
     const QJSValue r = fn.call({QJSValue(id), m_engine->toScriptValue(scriptProps), info});
     if (r.isError()) {
         qWarning().noquote() << "[SCENESCRIPT] yüklenemedi (" << property << "):" << r.toString()
@@ -502,6 +838,16 @@ void WeSceneScripts::setUserProperties(const QVariantMap &props) {
 void WeSceneScripts::start() {
     if (m_started) return;
     m_started = true;
+    // WE script'leri sahnedeki obje sırasıyla başlatır/günceller: bir objenin init()'i shared'a yazdığını
+    // sonraki objeler okur (Game of Life: Canvas shared.currentBrush'ı kurar, Tool Options okur).
+    // Sırası bilinmeyenler (script'in oluşturduğu katmanlar) sona; aynı objede ekleme sırası korunur.
+    std::stable_sort(m_scripts.begin(), m_scripts.end(), [this](const Script &a, const Script &b) {
+        auto ord = [this](const Script &s) {
+            const double oid = getProp(s.layerId, "objId").isValid() ? getProp(s.layerId, "objId").toDouble() : -1.0;
+            return oid >= 0 ? m_objOrder.value(qint64(oid), INT_MAX) : INT_MAX;
+        };
+        return ord(a) < ord(b);
+    });
     for (Script &s : m_scripts) {
         if (s.failed || !s.init.isCallable()) continue;
         const QJSValue r = s.init.call({propValue(*m_engine, scriptValueOf(s))});
@@ -516,6 +862,7 @@ void WeSceneScripts::start() {
         const QJSValue r = h.call({up});
         if (r.isError()) reportError(s, r, "applyUserProperties()");
     }
+    propagateHierarchy();
     qInfo().noquote() << "[SCENESCRIPT]" << m_scripts.size() << "script başlatıldı," << m_layers.size() << "katman";
     if (m_media) {   // başlangıç durumu (WE de script'e mevcut medyayı bildiriyor)
         dispatchMedia("mediaStatusChanged");
@@ -529,6 +876,13 @@ void WeSceneScripts::tick(double dt) {
     if (!m_started || (m_scripts.empty() && m_anims.empty())) return;
     dt = std::clamp(dt, 0.0, 0.25);
     m_runtime += dt;
+    for (size_t i = 0; i < m_state.size(); ++i) {
+        TexAnim &t = m_state[i].tex;
+        if (!t.detached || !t.playing || t.total <= 0 || dt <= 0) continue;
+        t.time = std::fmod(t.time + dt * t.rate, t.total);
+        if (t.time < 0) t.time += t.total;
+        if (QObject *o = layer(int(i))) o->setProperty("scriptTexTime", t.time);
+    }
     for (const Anim &a : m_anims) {
         const QVariantList v = WeKeyframes::evaluate(*static_cast<WeKeyframes::Animation *>(a.anim.get()), m_runtime, a.base);
         if (v.isEmpty()) continue;
@@ -537,10 +891,13 @@ void WeSceneScripts::tick(double dt) {
         else {
             QVariantList v3 = v;
             while (v3.size() < 3) v3 << 0.0;
+            // Keyframe açıları sahne JSON'u gibi RADYAN (pervane: 0 → 6.283 = tam tur); script
+            // tarafı ve QML scriptAngles DERECE.
+            if (a.property == "angles") for (QVariant &x : v3) x = qRadiansToDegrees(x.toDouble());
             setProp(a.layerId, a.property, v3);
         }
     }
-    if (m_scripts.empty()) return;
+    if (m_scripts.empty()) { propagateHierarchy(); return; }
     QJSValue eng = m_engine->globalObject().property("engine");
     eng.setProperty("frametime", dt);
     eng.setProperty("runtime", m_runtime);
@@ -554,6 +911,7 @@ void WeSceneScripts::tick(double dt) {
         if (r.isError()) reportError(s, r, "update()");
         else applyScriptResult(s, r);
     }
+    propagateHierarchy();
 }
 
 // ---- katman özellikleri: QML SceneLayerDelegate'in script* özelliklerine yazılır,
@@ -574,8 +932,8 @@ void WeSceneScripts::setPropJs(int id, const QString &name, const QVariant &valu
 }
 
 void WeSceneScripts::setProp(int id, const QString &name, const QVariant &valueIn) {
-    QObject *o = layer(id);
-    if (!o || id >= int(m_state.size())) return;
+    QObject *o = layer(id);   // sanal katmanda (grup objesi) null: yalnız durum güncellenir
+    if (id < 0 || id >= int(m_state.size())) return;
     // JS dizileri QJSValue sarmalı olarak gelir; QML 'var' özelliği için düz QVariantList'e çevir
     QVariant value = valueIn;
     if (value.userType() == qMetaTypeId<QJSValue>()) value = value.value<QJSValue>().toVariant();
@@ -602,9 +960,86 @@ void WeSceneScripts::setProp(int id, const QString &name, const QVariant &valueI
     if (st.written.contains(name) && same(st.props.value(name), stored)) return;
     st.written.insert(name);
     st.props[name] = stored;
-    o->setProperty(pn, qmlValue);
+    if (o) o->setProperty(pn, qmlValue);
+    if (name == "origin" || name == "scale" || name == "angles" || name == "visible") m_hierDirty = true;
     // JS önbelleği (C++'tan gelen değişiklikler için: animasyonlar, update() dönüşleri)
     if (m_engine && !m_inJsSet) m_engine->globalObject().property("__syncState").call({QJSValue(id), QJSValue(name), m_engine->toScriptValue(stored)});
+}
+
+static QVariantList layerEffects(QObject *o) {
+    return o ? o->property("layerData").toMap().value("effects").toList() : QVariantList();
+}
+int WeSceneScripts::effectCount(int id) const { return int(layerEffects(layer(id)).size()); }
+int WeSceneScripts::effectIndex(int id, const QString &name) const {
+    const QVariantList e = layerEffects(layer(id));
+    for (int i = 0; i < e.size(); ++i) if (e[i].toMap().value("fxName").toString() == name) return i;
+    for (int i = 0; i < e.size(); ++i) if (e[i].toMap().value("fxName").toString().compare(name, Qt::CaseInsensitive) == 0) return i;
+    return -1;
+}
+QString WeSceneScripts::effectName(int id, int index) const {
+    return layerEffects(layer(id)).value(index).toMap().value("fxName").toString();
+}
+bool WeSceneScripts::effectVisible(int id, int index) const {
+    if (id < 0 || id >= int(m_state.size())) return false;
+    auto it = m_state[size_t(id)].fxVisible.constFind(index);
+    if (it != m_state[size_t(id)].fxVisible.constEnd()) return it.value();
+    return !layerEffects(layer(id)).value(index).toMap().value("fxHidden").toBool();
+}
+void WeSceneScripts::setEffectVisible(int id, int index, bool on) {
+    QObject *o = layer(id);
+    if (!o || effectVisible(id, index) == on) return;
+    m_state[size_t(id)].fxVisible[index] = on;
+    QMetaObject::invokeMethod(o, "setEffectVisible", Q_ARG(QVariant, index), Q_ARG(QVariant, on));
+}
+void WeSceneScripts::setEffectMaterial(int id, int index, const QString &key, const QVariant &value) {
+    QObject *o = layer(id);
+    if (!o) return;
+    QVariant v = value;
+    if (v.userType() == qMetaTypeId<QJSValue>()) v = v.value<QJSValue>().toVariant();
+    QMetaObject::invokeMethod(o, "setEffectMaterial", Q_ARG(QVariant, index), Q_ARG(QVariant, key), Q_ARG(QVariant, v));
+}
+void WeSceneScripts::addEffectScript(QObject *layerItem, int index, const QString &script, const QVariantMap &scriptProps) {
+    if (!layerItem) return;
+    m_addingFxIndex = index;
+    addScript(layerItem, QStringLiteral("effect%1.visible").arg(index), script, scriptProps);
+    m_addingFxIndex = -1;
+}
+
+double WeSceneScripts::texAnim(int id, const QString &op, double arg) {
+    if (id < 0 || id >= int(m_state.size())) return 0;
+    TexAnim &t = m_state[size_t(id)].tex;
+    const int n = int(t.durations.size());
+    auto frameAt = [&](double time) {
+        if (n <= 1 || t.total <= 0) return 0;
+        double r = std::fmod(time, t.total);
+        if (r < 0) r += t.total;
+        for (int i = 0; i < n; ++i) { r -= t.durations[size_t(i)]; if (r < 0) return i; }
+        return n - 1;
+    };
+    // Ortak saatten ayrılırken o anki konumdan devam et (QML ortak saati ~ script çalışma süresi)
+    auto detach = [&]() { if (!t.detached) { t.detached = true; t.time = t.total > 0 ? std::fmod(m_runtime, t.total) : 0; } };
+    auto publish = [&]() { if (QObject *o = layer(id)) o->setProperty("scriptTexTime", t.detached ? t.time : -1.0); };
+    if (op == "frameCount") return std::max(1, n);
+    if (op == "duration") return t.total;
+    if (op == "isPlaying") return t.detached ? (t.playing ? 1 : 0) : 1;
+    if (op == "getFrame") return frameAt(t.detached ? t.time : m_runtime);
+    if (op == "getRate") return t.rate;
+    if (op == "setRate") { detach(); t.rate = arg; publish(); return 0; }
+    if (op == "play") { detach(); t.playing = true; publish(); return 0; }
+    if (op == "pause") { detach(); t.playing = false; publish(); return 0; }
+    if (op == "stop") { detach(); t.playing = false; t.time = 0; publish(); return 0; }
+    if (op == "join") { t.detached = false; t.playing = true; t.rate = 1; publish(); return 0; }
+    if (op == "setFrame") {
+        // İstenen karenin başlangıç zamanı (+ küçük pay: sınırda bir önceki kare seçilmesin)
+        detach();
+        const int f = n > 0 ? std::clamp(int(arg), 0, n - 1) : 0;
+        double start = 0;
+        for (int i = 0; i < f; ++i) start += t.durations[size_t(i)];
+        t.time = start + (f < n ? std::min(1e-4, t.durations[size_t(f)] * 0.5) : 0);
+        publish();
+        return 0;
+    }
+    return 0;
 }
 
 int WeSceneScripts::layerIndex(int id) const {
@@ -639,8 +1074,8 @@ int WeSceneScripts::createLayer(const QString &model, const QString &workshopId)
 }
 
 int WeSceneScripts::findLayer(const QString &name) const {
-    for (size_t i = 0; i < m_layers.size(); ++i)
-        if (m_layers[i] && m_layers[i]->property("layerData").toMap().value("name").toString() == name) return int(i);
+    for (size_t i = 0; i < m_state.size(); ++i)
+        if (m_state[i].props.value("name").toString() == name) return int(i);
     return -1;
 }
 

@@ -17,7 +17,8 @@ static QString readFile(const QString &p) { QFile f(p); if (!f.open(QIODevice::R
 int main(int argc, char **argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QGuiApplication app(argc, argv);
-    const QString assets = argc > 1 ? argv[1] : "./we";
+    if (argc < 2) { std::cerr << "kullanım: shader_batch <WE assets klasörü> [efekt]\n"; return 2; }
+    const QString assets = argv[1];
     const QString onlyEffect = argc > 2 ? argv[2] : QString();
     QDir effDir(assets + "/effects");
     int total = 0, ok = 0;

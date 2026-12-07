@@ -1006,19 +1006,31 @@ public:
                 else sym[n] = t;
             }
         }
+        // "#define AD 2.2" gibi sayısal sabitler float (color_grading: pow(rgb, 2.2 / endGamma))
+        {
+            static const QRegularExpression defNumRe(R"RX(^[ \t]*#define[ \t]+(\w+)[ \t]+\(?-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?f?\)?[ \t]*$)RX",
+                                                     QRegularExpression::MultilineOption);
+            auto it = defNumRe.globalMatch(src);
+            while (it.hasNext()) {
+                const QString n = it.next().captured(1);
+                if (!sym.contains(n)) sym[n] = "float";
+            }
+        }
         // Kullanıcı (ve include) fonksiyonlarının imzaları; aşırı yüklenenler atlanır.
         QMap<QString, QStringList> funcParams;
+        QMap<QString, QString> funcRet;
         QSet<QString> overloaded;
         {
             static const QRegularExpression fnRe(
-                R"RX(^[ \t]*(?:float|vec2|vec3|vec4|void|mat3|mat4)[ \t]+(\w+)[ \t]*\(([^)]*)\)[ \t]*(?:\{|$))RX",
+                R"RX(^[ \t]*(float|vec2|vec3|vec4|void|mat3|mat4|bool)[ \t]+(\w+)[ \t]*\(([^)]*)\)[ \t]*(?:\{|$))RX",
                 QRegularExpression::MultilineOption);
             auto it = fnRe.globalMatch(src);
             while (it.hasNext()) {
                 const auto m = it.next();
-                const QString name = m.captured(1);
+                const QString name = m.captured(2);
+                funcRet[name] = m.captured(1);
                 QStringList types;
-                for (const QString &p : m.captured(2).split(',')) {
+                for (const QString &p : m.captured(3).split(',')) {
                     static const QRegularExpression pRe(R"RX((?:in|out|inout|const|\s)*\b(float|vec2|vec3|vec4|int|bool|mat3|mat4|sampler2D)\b)RX");
                     const auto pm = pRe.match(p);
                     types << (pm.hasMatch() ? pm.captured(1) : QString());
@@ -1028,7 +1040,7 @@ public:
             }
         }
 
-        auto exprType = [&](const QString &eIn) -> QString {
+        std::function<QString(const QString &)> exprType = [&](const QString &eIn) -> QString {
             const QString e = eIn.trimmed();
             static const QRegularExpression idRe(R"RX(^(\w+)$)RX");
             static const QRegularExpression swzRe(R"RX(^(\w+)\.([xyzw]{1,4}|[rgba]{1,4})$)RX");
@@ -1045,6 +1057,74 @@ public:
                 return vecTypeOf(m.captured(2).size());
             }
             if (numRe.match(e).hasMatch()) return "float";
+            // Parantezli ifade ve üst düzey + - * / ile ayrılmış aritmetik: tüm parçaların türü biliniyorsa
+            // en geniş olanı (HLSL skaler yayılımı). Karşılaştırma/mantık/üçlü işleç varsa bilinmez.
+            {
+                if (e.startsWith('(')) {
+                    int dep = 0, k = 0;
+                    for (; k < e.size(); ++k) { if (e[k] == '(') ++dep; else if (e[k] == ')' && --dep == 0) break; }
+                    if (k == e.size() - 1) return exprType(e.mid(1, e.size() - 2));
+                }
+                QStringList parts;
+                int dep = 0, last = 0;
+                bool bad = false;
+                for (int k = 0; k < e.size(); ++k) {
+                    const QChar c = e[k];
+                    if (c == '(' || c == '[') ++dep;
+                    else if (c == ')' || c == ']') --dep;
+                    else if (dep == 0 && (c == '<' || c == '>' || c == '=' || c == '?' || c == '&' || c == '|' || c == '!' || c == ',')) { bad = true; break; }
+                    else if (dep == 0 && (c == '+' || c == '-' || c == '*' || c == '/') && k > 0) {
+                        // üs işareti (1e-5) ve tekli işleç (a * -b) bölme noktası değil
+                        int pk = k - 1;
+                        while (pk >= 0 && e[pk].isSpace()) --pk;
+                        if (pk < 0 || QString("+-*/(").contains(e[pk])) continue;
+                        if ((c == '+' || c == '-') && (e[pk] == 'e' || e[pk] == 'E') && pk > 0 && e[pk - 1].isDigit()) continue;
+                        parts << e.mid(last, k - last); last = k + 1;
+                    }
+                }
+                if (!bad && !parts.isEmpty()) {
+                    parts << e.mid(last);
+                    // HLSL: skaler yayılır, farklı boyutlu vektörler küçüğe kısaltılır
+                    int vmin = 0;
+                    for (QString pt : parts) {
+                        pt = pt.trimmed();
+                        while (pt.startsWith('-') || pt.startsWith('+')) pt = pt.mid(1).trimmed();
+                        const QString t = exprType(pt);
+                        if (t.isEmpty() || compsOf(t) == 0) return QString();
+                        const int c = compsOf(t);
+                        if (c > 1) vmin = vmin ? qMin(vmin, c) : c;
+                    }
+                    return vecTypeOf(vmin ? vmin : 1);
+                }
+            }
+            // Tam ifade tek bir çağrıysa: kurucu (vec2(...)) kendi türünü, bileşen bazlı fonksiyonlar
+            // (mix/min/max/clamp/abs...) en geniş bilinen argümanın türünü verir (HLSL yayılımı).
+            static const QRegularExpression callRe(R"RX(^(\w+)\s*\()RX");
+            if ((m = callRe.match(e)).hasMatch() && !texRe.match(e).hasMatch()) {
+                const QString fn = m.captured(1);
+                const int open = m.capturedEnd() - 1;
+                int close = -1;
+                QStringList a;
+                if (splitCallArgs(e, open, &close, &a) && close == e.size() - 1) {
+                    if (fn == "float" || fn == "vec2" || fn == "vec3" || fn == "vec4") return fn;
+                    if (fn == "CAST2" || fn == "CAST3" || fn == "CAST4") return "vec" + fn.right(1);   // WE makrosu
+                    if (funcRet.contains(fn) && !overloaded.contains(fn)) return funcRet[fn];
+                    static const QSet<QString> cw{"mix", "min", "max", "clamp", "abs", "fract", "frac", "floor", "ceil",
+                                                  "sqrt", "sin", "cos", "tan", "exp", "exp2", "log", "log2", "pow", "sign",
+                                                  "smoothstep", "round", "trunc", "normalize", "asin", "acos", "radians",
+                                                  "degrees", "saturate", "inversesqrt", "rsqrt"};
+                    if (cw.contains(fn)) {
+                        int vmin = 0;
+                        const int nargs = (fn == "smoothstep") ? a.size() : (fn == "mix" ? qMin(2, int(a.size())) : a.size());
+                        for (int k = (fn == "smoothstep" ? 2 : 0); k < nargs; ++k) {
+                            const QString t = exprType(a[k]);
+                            if (t.isEmpty() || compsOf(t) == 0) return QString();
+                            if (compsOf(t) > 1) vmin = vmin ? qMin(vmin, compsOf(t)) : compsOf(t);
+                        }
+                        return vecTypeOf(vmin ? vmin : 1);
+                    }
+                }
+            }
             if (texRe.match(e).hasMatch()) {
                 const int open = e.indexOf('(');
                 int close = -1;
@@ -1061,6 +1141,53 @@ public:
             return expr;
         };
 
+        // HLSL aritmetiği: farklı boyutlu vektör işlenenler küçüğe kısaltılır ("vec2 * vec4" -> vec4.xy).
+        // Yalnız üst düzey + - * / ile ayrılmış ve tüm parça türleri bilinen ifadelere dokunulur.
+        auto narrowArith = [&](const QString &eIn) -> QString {
+            const QString e = eIn;
+            QList<QPair<int, int>> spans;   // [başlangıç, bitiş)
+            int dep = 0, last = 0;
+            for (int k = 0; k < e.size(); ++k) {
+                const QChar c = e[k];
+                if (c == '(' || c == '[') ++dep;
+                else if (c == ')' || c == ']') --dep;
+                else if (dep == 0 && (c == '<' || c == '>' || c == '=' || c == '?' || c == '&' || c == '|' || c == '!' || c == ',' || c == ':')) return eIn;
+                else if (dep == 0 && (c == '+' || c == '-' || c == '*' || c == '/') && k > 0) {
+                    int pk = k - 1;
+                    while (pk >= 0 && e[pk].isSpace()) --pk;
+                    if (pk < 0 || QString("+-*/(").contains(e[pk])) continue;
+                    if ((c == '+' || c == '-') && (e[pk] == 'e' || e[pk] == 'E') && pk > 0 && e[pk - 1].isDigit()) continue;
+                    spans << qMakePair(last, k); last = k + 1;
+                }
+            }
+            if (spans.isEmpty()) return eIn;
+            spans << qMakePair(last, int(e.size()));
+            QList<int> comps;
+            int vmin = 0;
+            for (const auto &sp : spans) {
+                QString pt = e.mid(sp.first, sp.second - sp.first).trimmed();
+                while (pt.startsWith('-') || pt.startsWith('+')) pt = pt.mid(1).trimmed();
+                const QString t = exprType(pt);
+                if (t.isEmpty() || compsOf(t) == 0) return eIn;
+                comps << compsOf(t);
+                if (compsOf(t) > 1) vmin = vmin ? qMin(vmin, compsOf(t)) : compsOf(t);
+            }
+            bool any = false;
+            for (int c : comps) if (c > 1 && c > vmin) any = true;
+            if (!any) return eIn;
+            QString out = e;
+            for (int i = spans.size() - 1; i >= 0; --i) {
+                if (comps[i] <= 1 || comps[i] == vmin) continue;
+                const QString raw = e.mid(spans[i].first, spans[i].second - spans[i].first);
+                QString core = raw.trimmed();
+                QString sign;
+                while (core.startsWith('-') || core.startsWith('+')) { sign += core[0]; core = core.mid(1).trimmed(); }
+                out.replace(spans[i].first, spans[i].second - spans[i].first,
+                            " " + sign + "(" + core + ")." + QString("xyzw").left(vmin) + " ");
+            }
+            return out;
+        };
+
         // (1) Fonksiyon çağrısı argümanları (iç içe çağrılar önce).
         std::function<QString(const QString &)> rewriteCalls = [&](const QString &text) -> QString {
             QString out;
@@ -1075,12 +1202,30 @@ public:
                 QStringList args;
                 if (!splitCallArgs(text, open, &close, &args)) { out += text.mid(pos); break; }
                 out += text.mid(pos, open + 1 - pos);
-                for (QString &a : args) a = rewriteCalls(a);
+                for (QString &a : args) a = narrowArith(rewriteCalls(a));
                 // HLSL lerp(): uç noktalardan biri skaler, diğeri vektörse skaler vektöre yayılır.
                 if (name == "mix" && args.size() == 3) {
                     const QString t0 = exprType(args[0]), t1 = exprType(args[1]);
                     if (compsOf(t0) > 1 && t1 == "float") args[1] = t0 + "(" + args[1].trimmed() + ")";
                     else if (t0 == "float" && compsOf(t1) > 1) args[0] = t1 + "(" + args[0].trimmed() + ")";
+                    // lerp(vec4, vec3, t): HLSL büyüğü küçüğe kısaltır (hue_shift)
+                    else if (compsOf(t0) > 1 && compsOf(t1) > 1 && t0 != t1) {
+                        const int c = qMin(compsOf(t0), compsOf(t1));
+                        if (compsOf(t0) > c) args[0] = "(" + args[0].trimmed() + ")." + QString("xyzw").left(c);
+                        else args[1] = "(" + args[1].trimmed() + ")." + QString("xyzw").left(c);
+                    }
+                    // lerp(a, b, bool): HLSL bool'u float'a yükseltir; GLSL mix(vecN, vecN, bool) yok
+                    if (exprType(args[2]) == "bool") args[2] = "float(" + args[2].trimmed() + ")";
+                }
+                // HLSL pow/min/max/step/atan2/fmod...: bir argüman vektör, diğeri skaler ise skaler yayılır
+                // (pow(color, 2.2 / gamma) — color_grading/tone_mapping, 4 sahne). GLSL aynı tür ister.
+                static const QSet<QString> bin{"pow", "min", "max", "step", "mod", "atan", "distance", "dot", "reflect"};
+                if (bin.contains(name) && args.size() == 2) {
+                    const QString t0 = exprType(args[0]), t1 = exprType(args[1]);
+                    const bool scalarOk = (name == "min" || name == "max" || name == "mod");   // GLSL'de (vecN, float) var
+                    if (!scalarOk && compsOf(t0) > 1 && t1 == "float") args[1] = t0 + "(" + args[1].trimmed() + ")";
+                    else if (compsOf(t1) > 1 && t0 == "float" && name != "dot" && name != "distance")
+                        args[0] = t1 + "(" + args[0].trimmed() + ")";
                 }
                 for (int i = 0; i < args.size(); ++i) {
                     QString a = args[i];
@@ -1119,12 +1264,14 @@ public:
                     if (!sym.contains(name) || ambiguous.contains(name)) continue;
                     lhsType = swz.isEmpty() ? sym[name] : vecTypeOf(swz.size() - 1);
                 } else if (!swz.isEmpty()) continue;
-                const QString rhs = m.captured(6);
+                const QString orig = m.captured(6);
+                const QString rhs = narrowArith(orig);
                 const QString rt = exprType(rhs);
-                if (compsOf(lhsType) == 0 || compsOf(rt) == 0 || rt == lhsType) continue;
-                if (!(compsOf(rt) > compsOf(lhsType) || compsOf(rt) == 1)) continue;
-                const QString fixed = narrow(rhs, rt, lhsType);
-                if (fixed == rhs) continue;
+                QString fixed = rhs;
+                if (compsOf(lhsType) > 0 && compsOf(rt) > 0 && rt != lhsType
+                    && (compsOf(rt) > compsOf(lhsType) || compsOf(rt) == 1))
+                    fixed = narrow(rhs, rt, lhsType);
+                if (fixed == orig) continue;
                 out += src.mid(last, m.capturedStart(6) - last) + fixed;
                 last = m.capturedEnd(6);
             }
@@ -1132,6 +1279,76 @@ public:
             src = out;
         }
         return src;
+    }
+
+    // HLSL'de olmayan ama GLSL'de yerleşik olan adlarla (mod, mix, fract...) shader kendi fonksiyonunu
+    // tanımlayabiliyor (WE HLSL derlediği için çakışma yok). GLSL'de aynı imza yerleşiği yeniden
+    // tanımlar ("overloaded functions must have the same parameter precision qualifiers"). Böyle bir
+    // tanım varsa o adın tüm çağrıları kullanıcı fonksiyonuna gider (HLSL'de başka anlamı yoktu):
+    // tanım ve çağrılar "_u_<ad>" olarak yeniden adlandırılır. fmod->mod eşlemesi bundan sonra
+    // yapıldığı için onu etkilemez. (Game of Life: aligned_halftone "float mod(float,float)")
+    static QString renameBuiltinShadows(const QString &srcIn) {
+        static const QStringList names{"mod", "mix", "fract", "inversesqrt", "texture", "equal", "notEqual",
+                                       "lessThan", "greaterThan", "lessThanEqual", "greaterThanEqual"};
+        QString src = srcIn;
+        for (const QString &n : names) {
+            const QRegularExpression defRe(QString(R"RX(^[ \t]*(?:float[234]?|vec[234]|int|bool|mat[234])[ \t]+%1[ \t]*\()RX").arg(n),
+                                           QRegularExpression::MultilineOption);
+            if (!defRe.match(src).hasMatch()) continue;
+            src.replace(QRegularExpression(QString(R"RX((?<![\w.])%1(?=\s*\())RX").arg(n)), "_u_" + n);
+        }
+        return src;
+    }
+
+    // WE shader'ları HLSL olarak derler: `if (f)` / `while (f)` koşulu float/int olabilir (0 dışı = true).
+    // GLSL bool ister; koşul bool(...) ile sarılır (bool(bool) da geçerli olduğu için her koşula güvenli).
+    // Önişlemci satırları (#if/#elif) atlanır. (Game of Life: canvas_prepare_undo, diffview_acquire_step)
+    static QString fixScalarConditions(const QString &src) {
+        QString out;
+        out.reserve(src.size() + 64);
+        const int n = src.size();
+        int i = 0;
+        auto ident = [](QChar c) { return c.isLetterOrNumber() || c == '_'; };
+        while (i < n) {
+            if (src[i] == '/' && i + 1 < n && src[i + 1] == '/') {          // satır yorumu
+                const int e = src.indexOf('\n', i);
+                const int end = e < 0 ? n : e;
+                out += src.mid(i, end - i); i = end; continue;
+            }
+            if (src[i] == '/' && i + 1 < n && src[i + 1] == '*') {          // blok yorum
+                const int e = src.indexOf("*/", i + 2);
+                const int end = e < 0 ? n : e + 2;
+                out += src.mid(i, end - i); i = end; continue;
+            }
+            if (src[i] == '#') {                                          // önişlemci satırı
+                const int e = src.indexOf('\n', i);
+                const int end = e < 0 ? n : e;
+                out += src.mid(i, end - i); i = end; continue;
+            }
+            int kw = 0;
+            if ((i == 0 || !ident(src[i - 1]))) {
+                if (src.mid(i, 2) == "if" && (i + 2 >= n || !ident(src[i + 2]))) kw = 2;
+                else if (src.mid(i, 5) == "while" && (i + 5 >= n || !ident(src[i + 5]))) kw = 5;
+            }
+            if (kw) {
+                int j = i + kw;
+                while (j < n && src[j].isSpace()) ++j;
+                if (j < n && src[j] == '(') {
+                    int depth = 0, k = j;
+                    for (; k < n; ++k) {
+                        if (src[k] == '(') ++depth;
+                        else if (src[k] == ')' && --depth == 0) break;
+                    }
+                    if (k < n) {
+                        const QString inner = src.mid(j + 1, k - j - 1);
+                        out += src.mid(i, j - i) + "(bool(" + fixScalarConditions(inner) + "))";
+                        i = k + 1; continue;
+                    }
+                }
+            }
+            out += src[i++];
+        }
+        return out;
     }
 
     // WE'nin shader dili C tarzı dönüşümleri kabul eder: "(float)x", "(int)(a+b)", "(uint)f(x)[0]".
@@ -1219,8 +1436,8 @@ public:
             }
         }
 
-        vertSrc = fixCStyleCasts(vertSrc);
-        fragSrc = fixCStyleCasts(fragSrc);
+        vertSrc = renameBuiltinShadows(fixScalarConditions(fixCStyleCasts(vertSrc)));
+        fragSrc = renameBuiltinShadows(fixScalarConditions(fixCStyleCasts(fragSrc)));
 
         // 2) Combo'lar: dışarıdan gelenler + (include'lar dahil) kaynaklardaki [COMBO] varsayılanları.
         QMap<QString, int> combos = combosIn;
@@ -1294,8 +1511,22 @@ vec4 texSample2D(sampler2D s, vec2 uv) {
 }
 
 vec4 texSample2DLod(sampler2D s, vec2 uv, float lod) { return textureLod(s, uv, lod); }
+// HLSL tex2D(s, float3/float4) ilk iki bileşeni kullanır (chromatic_aberration: texSample2D(g_Texture0, v_TexCoord))
+vec4 texSample2D(sampler2D s, vec3 uv) { return texSample2D(s, uv.xy); }
+vec4 texSample2D(sampler2D s, vec4 uv) { return texSample2D(s, uv.xy); }
 
 )";
+// HLSL log10 GLSL'de yok (tone_mapping): kaynak kendisi tanımlamıyorsa eklenir
+{
+    const QString both = vertSrc + "\n" + fragSrc;
+    if (both.contains(QRegularExpression("\\blog10\\s*\\(")) && !both.contains(QRegularExpression("\\b\\w+\\s+log10\\s*\\([^;{]*\\)\\s*\\{"))
+        && !both.contains(QRegularExpression("#\\s*define\\s+log10\\b"))) {
+        preamble += "float log10(float x) { return log(x) * 0.4342944819; }\n"
+                    "vec2 log10(vec2 x) { return log(x) * 0.4342944819; }\n"
+                    "vec3 log10(vec3 x) { return log(x) * 0.4342944819; }\n"
+                    "vec4 log10(vec4 x) { return log(x) * 0.4342944819; }\n";
+    }
+}
 
 // HLSL adları (bazı workshop shader'ları doğrudan kullanıyor): yalnızca kaynakta geçip kaynak kendisi
 // tanımlamıyorsa eklenir (kendi "lerp" fonksiyonunu ya da "#define float2" tanımını yapanlarla çakışmasın)
@@ -1353,6 +1584,46 @@ vec4 texSample2DLod(sampler2D s, vec2 uv, float lod) { return textureLod(s, uv, 
                 }
                 out += src->mid(last);
                 *src = out;
+                // int değişkene bileşik atama: HLSL "bar *= step(...)" işlemi float'ta yapıp int'e çevirir.
+                // GLSL int *= float kabul etmez -> "bar = int(float(bar) * (İFADE));". Aynı ad float/vec
+                // olarak da tanımlıysa (belirsiz) dokunulmaz. (Simple_Audio_Bars)
+                {
+                    QSet<QString> ints, others;
+                    static const QRegularExpression intDecl(R"(\bint\s+(\w+)\s*[=;,)])");
+                    static const QRegularExpression otherDecl(R"(\b(?:float|vec[234]|bool|uint)\s+(\w+)\s*[=;,)\[])");
+                    for (auto it = intDecl.globalMatch(*src); it.hasNext();) ints.insert(it.next().captured(1));
+                    for (auto it = otherDecl.globalMatch(*src); it.hasNext();) others.insert(it.next().captured(1));
+                    static const QRegularExpression compRe(R"((^|[;{}\n])([ \t]*)(\w+)[ \t]*([-+*/])=[ \t]*([^;{}]+);)");
+                    out.clear(); last = 0;
+                    for (auto it = compRe.globalMatch(*src); it.hasNext();) {
+                        const auto m = it.next();
+                        const QString n = m.captured(3);
+                        if (!ints.contains(n) || others.contains(n) || topLevelComma(m.captured(5))) continue;
+                        out += src->mid(last, m.capturedStart() - last);
+                        out += m.captured(1) + m.captured(2) + n + " = int(float(" + n + ") " + m.captured(4) + " ("
+                               + m.captured(5).trimmed() + "));";
+                        last = m.capturedEnd();
+                    }
+                    out += src->mid(last);
+                    *src = out;
+                    // float/vec'e bool işlenen: HLSL bool'u 0/1 float'a yükseltir ("barLeft *= isLeftChannel;").
+                    QSet<QString> bools;
+                    static const QRegularExpression boolDecl(R"(\bbool\s+(\w+)\s*[=;,)])");
+                    for (auto it = boolDecl.globalMatch(*src); it.hasNext();) bools.insert(it.next().captured(1));
+                    for (const QString &b : std::as_const(ints)) bools.remove(b);
+                    if (!bools.isEmpty()) {
+                        static const QRegularExpression boolUse(R"(\b(\w+)(\s*(?:[-+*/]=|=(?!=))\s*)(\w+)\s*;)");
+                        out.clear(); last = 0;
+                        for (auto it = boolUse.globalMatch(*src); it.hasNext();) {
+                            const auto m = it.next();
+                            if (!bools.contains(m.captured(3)) || bools.contains(m.captured(1)) || ints.contains(m.captured(1))) continue;
+                            out += src->mid(last, m.capturedStart(3) - last) + "float(" + m.captured(3) + ")";
+                            last = m.capturedEnd(3);
+                        }
+                        out += src->mid(last);
+                        *src = out;
+                    }
+                }
                 out.clear(); last = 0;
                 for (auto it = forCondRe.globalMatch(*src); it.hasNext();) {
                     const auto m = it.next();
@@ -1721,6 +1992,28 @@ vec4 texSample2DLod(sampler2D s, vec2 uv, float lod) { return textureLod(s, uv, 
 
             frag = preamble + uniformBlock + samplerDecls
                  + varyingInDecls + fragOutDecl + frag;
+
+            // HLSL'de fragment girdileri main parametresidir ve yazılabilir ("v_TexCoord.y = 1.0 - v_TexCoord.y",
+            // Simple_Audio_Bars). GLSL'de 'in' salt okunur: yazılan girdi "<ad>_we_in" olarak yeniden adlandırılır,
+            // aynı adla global bir kopya tanımlanır ve main()'in başında doldurulur.
+            {
+                static const QRegularExpression inRe(R"RX(layout\(location = \d+\) in (\w+) (\w+);)RX");
+                QStringList copies;
+                for (auto it = inRe.globalMatch(frag); it.hasNext();) {
+                    const auto m = it.next();
+                    const QString type = m.captured(1), name = m.captured(2);
+                    const QRegularExpression wr("\\b" + name + "\\b(?:\\.[xyzwrgba]{1,4}|\\[[^\\]]*\\])?\\s*(?:[-+*/]?=(?!=)|\\+\\+|--)");
+                    if (!frag.contains(wr)) continue;
+                    copies << QString("%1 = %1_we_in;").arg(name);
+                    frag.replace(m.captured(0), QString("%1_we_in;\n%2 %3;").arg(m.captured(0).chopped(1), type, name));
+                }
+                if (!copies.isEmpty()) {
+                    static const QRegularExpression mainRe(R"RX(void\s+main\s*\(\s*\)\s*\{)RX");
+                    int at = -1;
+                    for (auto it = mainRe.globalMatch(frag); it.hasNext();) at = it.next().capturedEnd();
+                    if (at >= 0) frag.insert(at, "\n    " + copies.join("\n    "));
+                }
+            }
         }
 
         res.success = true;
@@ -1780,7 +2073,7 @@ vec4 texSample2DLod(sampler2D s, vec2 uv, float lod) { return textureLod(s, uv, 
 
         if (qsb.exitCode() != 0) {
             if (errorOut) {
-                *errorOut = "qsb derleme hatası:\n" + QString::fromUtf8(qsb.readAllStandardError())
+                *errorOut = "qsb derleme hatası (" + srcPath + "):\n" + QString::fromUtf8(qsb.readAllStandardError())
                             + QString::fromUtf8(qsb.readAllStandardOutput());
             }
             return QString();

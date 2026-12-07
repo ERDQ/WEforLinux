@@ -599,7 +599,7 @@ static std::shared_ptr<SystemDef> loadSystemDef(const QStringList &roots, const 
             od.p[0] = num(o, "distanceinner", 0); od.p[1] = num(o, "distanceouter", 1000);
             od.p[2] = num(o, "speedinner", 1000); od.p[3] = num(o, "speedouter", 0);
         } else if (n == "controlpointattract") {
-            // WE (varsayılanlar, 2B birimler): offset "0 0 0", scale 512, threshold 512,
+            // WE varsayılanları (2B birimler): offset "0 0 0", scale 512, threshold 512,
             // deletethreshold 15, flags 0.
             od.kind = K::ControlPointAttract; od.cp = int(num(o, "controlpoint", 0)); od.v0 = vec3(o, "offset", QVector3D());
             // (3B: scale 20, threshold 5, deletethreshold 0.5)
@@ -1069,7 +1069,7 @@ void WeParticlesItem::emitParticle(SystemRuntime &rt, int ei, const QVector3D *a
 void WeParticlesItem::applyInitializers(SystemRuntime &rt, Particle &p) {
     // WE: ömür 1, renk/alfa sistemin taban değeri; sizerandom/alpharandom/colorrandom
     // mevcut değeri ÇARPAR, rotationrandom/angularvelocityrandom EKLER, lifetimerandom atar.
-    // Varsayılanlar 2B/3B'ye göre.
+    // Varsayılanlar 2B/3B'ye göre (WE varsayılanları).
     const bool d2 = rt.def->ortho;
     p.life = 1; p.baseAlpha = 1; p.baseColor = QVector3D(1, 1, 1);
     double sizeMul = 1; bool hasSize = false;
@@ -1233,7 +1233,7 @@ void WeParticlesItem::applyOperators(SystemRuntime &rt, Particle &p, double dt) 
             break;
         case K::SizeChange: case K::AlphaChange: {
             const double t = q[1] > q[0] ? clamp01((f - q[0]) / (q[1] - q[0])) : (f >= q[0] ? 1 : 0);
-            // WE: "size" override sizechange'in startvalue/endvalue'sunu da çarpar (bağlama tip 7)
+            // WE: "size" override sizechange'in startvalue/endvalue'sunu da çarpar (WE bağlaması)
             if (op.kind == K::SizeChange) sizeMul *= lerp(q[2], q[3], t) * m_override.size;
             else alphaMul *= lerp(q[2], q[3], t);
             break;
@@ -1255,7 +1255,8 @@ void WeParticlesItem::applyOperators(SystemRuntime &rt, Particle &p, double dt) 
             // WE (tip 7) konumu her karede artımlı değiştirir: Δ = (sin A(yaş) − sin A(yaş−dt))·amp.
             // Toplamı doğumdan bu yana sin A(yaş) − sin A(0) olduğundan ofset olarak tutulur (doğumda sıçrama yok).
             //   A(t) = freq·(t + faz); x ve z aynı dalga, y'nin zamanı 2π·r kaydırılmış. freq/faz/amp aynı r'den.
-            const double fr = q[0] + r * (q[1] - q[0]), amp = q[2] + r * (q[3] - q[2]), ph = q[4] + r * (q[5] - q[4]);
+            // "speed" override frequencymin/max'ı çarpar (WE bağlaması).
+            const double fr = (q[0] + r * (q[1] - q[0])) * m_override.speed, amp = q[2] + r * (q[3] - q[2]), ph = q[4] + r * (q[5] - q[4]);
             const double dx = amp * (std::sin(fr * (p.age + ph)) - std::sin(fr * ph));
             const double phy = ph + 2 * M_PI * r;
             const double dy = amp * (std::sin(fr * (p.age + phy)) - std::sin(fr * phy));
@@ -1266,7 +1267,8 @@ void WeParticlesItem::applyOperators(SystemRuntime &rt, Particle &p, double dt) 
             // WE (tip 14): faz = r·(phasemax−phasemin) + zaman·timescale (phasemin
             // kullanılmıyor), hız = lerp(speedmin, speedmax, r)·ses, P = (konum + faz)·scale;
             //   vel.x += snoise(Px,Py,Pz)·dt·mask.x·hız, vel.y += snoise(Pz,Px,Py)·..., vel.z += snoise(Py,Pz,Px)·...
-            double sp = lerp(q[2], q[3], r);
+            // "speed" override speedmin/max'ı çarpar (WE bağlaması).
+            double sp = lerp(q[2], q[3], r) * m_override.speed;
             if (op.audio.active()) sp *= oi < rt.opAudio.size() ? rt.opAudio[oi] : audioFactor(op.audio);
             const double ph = r * (q[5] - q[4]) + rt.time * q[1];
             const double px = (p.pos.x() + ph) * q[0], py = (p.pos.y() + ph) * q[0], pz = (p.pos.z() + ph) * q[0];
@@ -1284,7 +1286,7 @@ void WeParticlesItem::applyOperators(SystemRuntime &rt, Particle &p, double dt) 
                 const double dist = r.length();
                 const double t = q[1] > q[0] ? clamp01((dist - q[0]) / (q[1] - q[0])) : 0;
                 const double au = !op.audio.active() ? 1.0 : oi < rt.opAudio.size() ? rt.opAudio[oi] : audioFactor(op.audio);   // WE: hız × ses
-                p.vel += tan * float(lerp(q[2], q[3], t) * au * dt);
+                p.vel += tan * float(lerp(q[2], q[3], t) * m_override.speed * au * dt);   // speed override: speedinner/outer
             }
             break;
         }
@@ -1294,7 +1296,7 @@ void WeParticlesItem::applyOperators(SystemRuntime &rt, Particle &p, double dt) 
             const QVector3D d = (rt.cpSim[op.cp] + op.v0) - p.pos;
             const double dist = d.length();
             if (dist > 1.17549435e-38 && dist < q[0]) {
-                double k = (1.0 - dist / q[0]) * q[1] * dt;
+                double k = (1.0 - dist / q[0]) * q[1] * m_override.speed * dt;   // speed override: scale
                 if ((int(q[3]) & 2) && dist < k) k = dist;
                 p.vel += d / float(dist) * float(k);
             }
@@ -1485,7 +1487,7 @@ void WeParticlesItem::stepSystem(int index, double dt) {
         if (e.duration > 0 && active > e.duration) continue;
         if (e.instantaneous > 0 && e.rate <= 0) continue;
 
-        // WE: instanceoverride "count" emitter rate'ini çarpar (bağlama);
+        // WE: instanceoverride "count" emitter rate'ini çarpar (WE bağlaması);
         // "rate" ise simülasyon hızıdır (dt'yi çarpar, bkz. step()).
         double rate = e.rate * m_override.count;
         if (e.audio.active()) rate *= audioFactor(e.audio);   // WE: rate × ses (her karede)

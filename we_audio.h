@@ -1,6 +1,6 @@
 // we_audio.h — Sistem sesinin frekans spektrumu (WE'nin ses tepkili wallpaper'ları için).
 //
-// WE'nin kuralı:
+// WE'nin kuralı birebir:
 //   1) Analiz (her 1280 örnekte bir): N=1920 kompleks FFT, girdi re = x·127+127, im = 1/re; bin 1..639
 //      -> 64 bant (üs 0.25 eşlemesi, bant içinde max), yüksek frekans eğimi 0.501−0.499·cos, ölçek
 //      0.001·640/960.

@@ -8,6 +8,9 @@ boyutta `--render-test` ile bizim kare çizilir ve yan yana bir görsel + kaba b
 
 Kullanım: we_compare.py <çıktı-klasörü> [id1,id2,...] [--frames N] [--load-wait SN] [--workspace N] [--output AD]
   --workspace N: tüm işi N. masaüstünde yap (oraya geçilir, pop-out oraya taşınır, geri dönülmez)
+  --hidden:      (önerilen) WE pencereleri gizli özel çalışma alanında (special:wecap) açılır ve tek pencere
+                 olarak yakalanır (grim -T, tools/toplevels); bizim çizim pencerelerin arkasında (layer-shell
+                 BOTTOM) alınır. Kullanıcının masaüstü/ekranı değişmez. Kural kurulumu araç tarafından yapılır.
   --output AD:   kullanıcının ekranına hiç dokunmadan, sanal monitörde (ör. HEADLESS-1) çalış. Önceden:
                  hyprctl output create headless, uzağa konumla, ve "Wallpaper Pop-out" penceresini o
                  monitöre yollayan bir pencere kuralı (no_initial_focus) ekle. Masaüstü değiştirilmez.
@@ -18,7 +21,7 @@ import json, os, subprocess, sys, time
 HOME = os.path.expanduser("~")
 WE_EXE = HOME + "/.local/share/Steam/steamapps/common/wallpaper_engine/wallpaper64.exe"
 WORKSHOP = HOME + "/.steam/steamapps/workshop/content/431960"
-STUDIO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "wallpaper-engine-studio")
+STUDIO = os.environ.get("WE_STUDIO", HOME + "/wallpaper-engine/build/wallpaper-engine-studio")
 POP = "Wallpaper Pop-out"
 
 
@@ -121,7 +124,9 @@ def ensure_we(log):
         return True
     log("  WE kapalı: Steam ile yeniden başlatılıyor")
     kill_control()
-    subprocess.Popen(["steam", "-applaunch", "431960"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # Bellek sınırıyla: WE arayüzü + motor sistemi OOM'a sokmuştu
+    subprocess.Popen(["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=2G", "-p", "MemorySwapMax=0",
+                      "steam", "-silent", "-applaunch", "431960"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(90):
         time.sleep(1)
         if we_running():
@@ -176,6 +181,46 @@ def capture_we_output(outdir, n, interval, output):
             got += 1
         time.sleep(interval)
     return got, (win["size"] if win else None)
+
+
+TOPLEVELS = HOME + "/wallpaper-engine/tools/toplevels/toplevels"
+
+
+def hidden_rules():
+    """WE pencerelerini görünmeyen özel çalışma alanına sessizce yollayan kurallar (odak çalmaz)."""
+    for name, key, val in (("wecap-pop", "title", "Wallpaper Pop-out"), ("wecap-app", "class", "steam_app_431960"),
+                           ("wecap-exe", "class", "wallpaper64.exe"), ("wecap-ui", "class", "wallpaperui.exe")):
+        sh(["hyprctl", "eval", 'hl.window_rule({ name = "%s", match = { %s = "%s" }, workspace = "special:wecap silent", '
+            'no_initial_focus = true, render_unfocused = true, focus_on_activate = false })' % (name, key, val)])
+
+
+def capture_we_hidden(outdir, n, interval):
+    """Pop-out'u ekranda göstermeden (ext-foreign-toplevel kimliğiyle grim -T) n kare al."""
+    # Kural öncesi açılmış ya da sınıfı sonradan değişen WE pencereleri (kenarlık/gölge) kullanıcının
+    # masaüstünde kalmasın: odak değiştirmeden gizli alana taşı
+    for c in hypr("clients"):
+        if c["class"] in ("steam_app_431960", "wallpaper64.exe", "wallpaperui.exe") and not c["workspace"]["name"].startswith("special"):
+            sh(["hyprctl", "dispatch", 'hl.dsp.window.move({ workspace = "special:wecap", window = "address:%s", follow = false })' % c["address"]])
+    if not os.path.exists(TOPLEVELS):
+        sh([os.path.dirname(TOPLEVELS) + "/build.sh"])
+    ident = None
+    for line in sh([TOPLEVELS]).stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 3 and parts[2] == POP:
+            ident = parts[0]
+    if not ident:
+        return 0, None
+    got = 0
+    for i in range(n):
+        f = f"{outdir}/we_{i:03d}.png"
+        if sh(["grim", "-T", ident, f]).returncode == 0:
+            got += 1
+        time.sleep(interval)
+    size = None
+    if got:
+        r = sh(["magick", "identify", "-format", "%w %h", f"{outdir}/we_000.png"]).stdout.split()
+        size = [int(r[0]), int(r[1])] if len(r) == 2 else None
+    return got, size
 
 
 def capture_we(outdir, n, interval, workspace=None):
@@ -238,13 +283,15 @@ def main():
         sys.exit(__doc__)
     out = args[0]
     ids = None
-    frames, load_wait, workspace, output = 4, 7.0, None, None
+    frames, load_wait, workspace, output, hidden = 4, 7.0, None, None, False
     i = 1
     while i < len(args):
         if args[i] == "--frames":
             frames = int(args[i + 1]); i += 2
         elif args[i] == "--workspace":
             workspace = int(args[i + 1]); i += 2
+        elif args[i] == "--hidden":
+            hidden = True; i += 1
         elif args[i] == "--output":
             output = args[i + 1]; i += 2
         elif args[i] == "--load-wait":
@@ -252,6 +299,8 @@ def main():
         else:
             ids = set(args[i].split(",")); i += 1
     os.makedirs(out + "/cmp", exist_ok=True)
+    if hidden:
+        hidden_rules()
     # WE'yi pencere modunda çökertenler (bilinen): atlanır, gereksiz yeniden başlatma olmasın
     skip = {"2918570218", "3346272138", "2905242840", "2782949537"}
     todo = [s for s in scenes() if (ids is None and s[0] not in skip) or (ids is not None and s[0] in ids)]
@@ -288,7 +337,8 @@ def main():
             if we_running():
                 stop_we()   # ensure_we bir sonraki sahnede yeniden başlatır
             continue
-        got, size = (capture_we_output(wd + "/we", frames, 0.5, output) if output
+        got, size = (capture_we_hidden(wd + "/we", frames, 0.5) if hidden
+                     else capture_we_output(wd + "/we", frames, 0.5, output) if output
                      else capture_we(wd + "/we", frames, 0.5, workspace))
         if got == 0:
             log("  WE karesi alınamadı (pencere yok/gizli)")

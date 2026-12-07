@@ -186,6 +186,48 @@ public:
         return matrix(it.value(), depth + 1) * local;
     }
 
+    // Ebeveynin dünya matrisi (ebeveyn yoksa false). Script'in yazdığı yerel dönüşümü dünyaya taşımak için.
+    bool parentMatrix(const QJsonObject &obj, QMatrix4x4 &out) const {
+        if (kNoParent || !obj.contains("parent") || !unwrap(obj.value("parent")).isDouble()) return false;
+        auto it = m_byId.constFind(qint64(unwrap(obj.value("parent")).toDouble()));
+        if (it == m_byId.constEnd()) return false;
+        out = matrix(it.value(), 1);
+        return true;
+    }
+
+    // En üst ata (ebeveyni olmayan); obje kökse kendisi. WE kamera parallax'ı kökün origin/parallaxDepth'ini kullanır.
+    QJsonObject root(const QJsonObject &obj) const {
+        QJsonObject cur = obj;
+        for (int depth = 0; depth < 32; ++depth) {
+            const QJsonValue pv = unwrap(cur.value("parent"));
+            if (kNoParent || !pv.isDouble()) break;
+            auto it = m_byId.constFind(qint64(pv.toDouble()));
+            if (it == m_byId.constEnd()) break;
+            cur = it.value();
+        }
+        return cur;
+    }
+
+    // Atalarından biri gizli mi (WE: görünürlük ebeveynden miras). scripted: atanın visible'ı script'e bağlı
+    // ve kayıtlı değeri false ise true döner ama bunu çalışma zamanı (WeSceneScripts) yönetir.
+    bool ancestorHidden(const QJsonObject &obj, bool *scripted = nullptr) const {
+        QJsonObject cur = obj;
+        for (int depth = 0; depth < 32; ++depth) {
+            const QJsonValue pv = unwrap(cur.value("parent"));
+            if (!pv.isDouble()) return false;
+            auto it = m_byId.constFind(qint64(pv.toDouble()));
+            if (it == m_byId.constEnd()) return false;
+            cur = it.value();
+            const QJsonValue vv = cur.value("visible");
+            const QJsonValue v = unwrap(vv);
+            if (v.isBool() && !v.toBool()) {
+                if (scripted) *scripted = vv.isObject() && vv.toObject().value("script").isString();
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Katmanın QML (Y aşağı) uzayındaki dikdörtgeni + dönüşü.
     Rect layerRect(const QJsonObject &obj) const {
         double w = m_w, h = m_h, s[3] = {0, 0, 0};
