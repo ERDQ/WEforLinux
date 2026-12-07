@@ -3,7 +3,6 @@ import QtQuick.Window 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
 import QtMultimedia
-import QtWebEngine
 import "translations.js" as Tr
 
 // Ana pencere — kütüphane arayüzü. Yerleşim orijinal Wallpaper Engine'e benzer:

@@ -2,7 +2,6 @@ import QtQuick
 import QtQuick.Window 2.15
 import QtMultimedia
 import QtQuick.Particles 2.15
-import QtWebEngine
 import WeParticles 1.0
 
 // Tek bir fiziksel monitöre karşılık gelen duvar kağıdı çıktı penceresi.
@@ -558,59 +557,15 @@ Window {
         anchors.fill: parent
         active: wallpaperOutputWindow.currentWallpaperVideo.includes(".html")
         visible: active
-        sourceComponent: webWallpaperComponent
-    }
-    Component {
-        id: webWallpaperComponent
-    Item {
-        anchors.fill: parent
-        // Duraklatma: son kare resim olarak gösterilir, sayfa gizlenip dondurulur (JS, video, ses durur)
-        readonly property bool paused: wallpaperOutputWindow.wePaused
-        onPausedChanged: {
-            if (paused) {
-                webView.grabToImage(function(result) {
-                    if (!wallpaperOutputWindow.wePaused) return
-                    frozenFrame.source = result.url
-                    webView.visible = false
-                    webView.lifecycleState = WebEngineView.LifecycleState.Frozen
-                })
-            } else {
-                webView.lifecycleState = WebEngineView.LifecycleState.Active
-                webView.visible = true
-                frozenFrame.source = ""
-            }
+        // Ayrı dosya: QtWebEngine modülü ancak bu Loader etkinleşince yüklenir.
+        source: active ? "WebWallpaper.qml" : ""
+        onLoaded: {
+            item.pageUrl = Qt.binding(() => wallpaperOutputWindow.currentWallpaperVideo)
+            item.paused = Qt.binding(() => wallpaperOutputWindow.wePaused)
+            item.muted = Qt.binding(() => wallpaperOutputWindow.audioSuppressed)
         }
-        Image { id: frozenFrame; anchors.fill: parent; cache: false }
-    WebEngineView {
-        id: webView
-        anchors.fill: parent
-        audioMuted: wallpaperOutputWindow.audioSuppressed
-        url: wallpaperOutputWindow.currentWallpaperVideo.includes(".html") ? wallpaperOutputWindow.currentWallpaperVideo : ""
-        backgroundColor: "transparent"
-
-        settings.javascriptEnabled: true
-        settings.localContentCanAccessRemoteUrls: true
-        // Qt 6.12'de varsayılanı kapalı: sayfanın kendi klasöründeki css/js/görselleri yüklenmiyordu
-        // (yalnız index.html açılıyor, stilsiz/siyah sayfa).
-        settings.localContentCanAccessFileUrls: true
-        settings.allowRunningInsecureContent: true
-        // Sayfa hatalarını günlüğe yaz (web wallpaper'larda neyin kırıldığını görmek için)
-        onJavaScriptConsoleMessage: function(level, message, line, source) {
-            if (level >= 1) console.warn("[WEB-JS]", message, "(" + source + ":" + line + ")")
-        }
-        onLoadingChanged: function(r) {
-            if (r.status === WebEngineView.LoadFailedStatus) console.warn("[WEB-LOAD] başarısız:", r.errorString, r.url)
-        }
-    }
-    }
     }
 
-    
-    
-    
-    
-    
-    
     MouseArea {
         id: cursorCatcher
         anchors.fill: parent

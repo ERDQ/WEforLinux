@@ -18,7 +18,7 @@ option(WE_NATIVE "Bu işlemciye özel optimizasyon (-march=native)" ON)
 include(CheckIPOSupported)
 check_ipo_supported(RESULT WE_IPO_OK OUTPUT WE_IPO_MSG LANGUAGES CXX)
 
-find_package(Qt6 REQUIRED COMPONENTS Gui Qml Quick Quick3D Multimedia Network WebEngineCore WebEngineQuick ShaderTools)
+find_package(Qt6 REQUIRED COMPONENTS Gui Qml Quick Quick3D Multimedia Network ShaderTools)
 find_package(Qt6 REQUIRED COMPONENTS GuiPrivate) # rhi/qshader.h: özel partikül shader yansıması
 find_package(LayerShellQt REQUIRED) # Wayland (Hyprland/wlroots) background katmanı için
 find_package(ZLIB REQUIRED) # .tex içindeki sıkıştırılmış (deflate) texture'lar için
@@ -63,8 +63,6 @@ target_link_libraries(wallpaper-engine-studio PRIVATE
     Qt6::Quick3D
     Qt6::Multimedia
     Qt6::Network
-    Qt6::WebEngineCore
-    Qt6::WebEngineQuick
     LayerShellQt::Interface
     ZLIB::ZLIB
 )
@@ -84,7 +82,7 @@ target_compile_definitions(wallpaper-engine-studio PRIVATE WE_SOURCE_DIR="${CMAK
 
 include(GNUInstallDirs)
 install(TARGETS wallpaper-engine-studio RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES main.qml SettingsWindow.qml WallpaperOutput.qml SceneLayerDelegate.qml translations.js
+install(FILES main.qml SettingsWindow.qml WallpaperOutput.qml WebWallpaper.qml SceneLayerDelegate.qml translations.js
         DESTINATION ${CMAKE_INSTALL_DATADIR}/wallpaper-engine-studio)
 install(FILES packaging/wallpaper-engine-studio.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/wallpaper-engine-studio)

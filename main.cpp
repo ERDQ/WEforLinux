@@ -1,5 +1,4 @@
 #include <QDesktopServices>
-#include <QtWebEngineQuick/QtWebEngineQuick>
 #include <QQmlApplicationEngine>
 #include <QCryptographicHash>
 #include <QColor>
@@ -46,15 +45,14 @@
 #include <QPointer>
 #include <QSocketNotifier>
 #include <iostream>
-#include <qtwebenginecoreglobal.h> 
 #include "helpers.h"
 #include "render_test.h"
 #include "we_particles.h"
 #include "we_puppet.h"
 #include "we_scenescript.h"
 #include "we_frameclock.h"
-#include "we_performance.h"
 #include "we_globalcursor.h"
+#include "we_performance.h"
 #include "we_audiotexture.h"
 #include "we_scene3d.h"
 #include "we_texture.h"
@@ -4093,7 +4091,9 @@ int main(int argc, char *argv[]) {
     // LayerShellQt::Window::get() çağrılan pencerelerde kullanır; bu çağrı tüm pencereleri
     // (kütüphane/ayarlar dahil) tam ekran layer yüzeyi yapıyordu.
     qputenv("QTWEBENGINE_DISABLE_SANDBOX", "1"); 
-    QtWebEngineQuick::initialize();
+    // QtWebEngine'e bağlanmıyoruz: QML modülü yalnızca web wallpaper açıldığında yüklenir (WebWallpaper.qml).
+    // Eklentiden başlatılabilmesi için paylaşılan OpenGL bağlamları QGuiApplication'dan ÖNCE açılmalı.
+    QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
 
     qInstallMessageHandler(customLogHandler);
 
