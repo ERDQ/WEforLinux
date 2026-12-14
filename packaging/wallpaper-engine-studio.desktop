@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Wallpaper Engine Studio
+Comment=Wallpaper Engine wallpapers on Wayland
+Comment[tr]=Wayland'da Wallpaper Engine duvar kağıtları
+Exec=wallpaper-engine-studio
+Icon=preferences-desktop-wallpaper
+Terminal=false
+Categories=Utility;Settings;
