@@ -274,6 +274,7 @@ static void writeThemeAccentForFolder(const QStringList &dirs) {
 // Quickshell tema rengi, Quickshell istek dosyası, otomatik Steam girişi) kapatılır.
 static bool g_renderTestMode = false;
 
+// Sampler adının doku yuvası: "g_Texture7" -> 7. Çözünürlük uniform'u (g_Texture7Resolution) bu numarayla
 // WE kamera parallax'ı: kayma = (kök.origin − P) × amount × kök.parallaxDepth.
 // Kök = en üst ata; çocuklar onun değerleriyle kayar. Origin'siz kök canvas merkezinde (World::matrix ile aynı).
 static void setParallax(QVariantMap &m, const SceneGeom::World &world, const QJsonObject &obj, double cw, double ch) {
@@ -286,7 +287,6 @@ static void setParallax(QVariantMap &m, const SceneGeom::World &world, const QJs
 }
 
 // eşleşir, sampler listesindeki sırayla değil (blend: [g_Texture0, g_Texture7(maske), g_Texture1...] gibi
-// Sampler adının doku yuvası: "g_Texture7" -> 7. Çözünürlük uniform'u (g_Texture7Resolution) bu numarayla
 // sıralarda ikon dokusuna başka dokunun boyutu gidiyordu; Game of Life ikonları 32/13 kat ölçekleniyordu).
 static int samplerSlot(const QString &samplerName, int fallback) {
     static const QRegularExpression re(QStringLiteral("^g_Texture(\\d+)$"));
@@ -1106,6 +1106,7 @@ public:
             const QJsonValue rawMi = gen.value(QLatin1String("cameraparallaxmouseinfluence"));
             g["cameraParallax"] = rawCp.isBool() && rawCp.toBool() && rawMi.isDouble() && rawMi.toDouble() != 0.0;
         }
+        g["cameraParallaxAmount"] = num("cameraparallaxamount", 0.5);
         // Katman kaydırması sahne bayrağı 0x100'e (cameraparallax, kullanıcıya bağlıysa değeri)
         // ve ortografik izdüşüme bağlı; fare etkisi ayrıca yukarıdaki cameraParallax'a. P'nin dayanağı kamera
         // göz konumu (scene.json camera.eye).
@@ -1116,23 +1117,29 @@ public:
             g["cameraEye"] = QVariantList{eye[0], eye[1]};
         }
         g["cameraParallaxDelay"] = num("cameraparallaxdelay", 0.1);
-        g["cameraParallaxAmount"] = num("cameraparallaxamount", 0.5);
         g["cameraParallaxMouseInfluence"] = num("cameraparallaxmouseinfluence", 0.5);   // WE varsayılanı 0.5
         // 3B model objeleri henüz çizilemiyor: bu sahnelerde QML clearcolor'ı çizmez, böylece
         // altta duran yedek preview görseli görünmeye devam eder.
         {
             QFile sf(findSceneJson(extractDir));
             bool has3d = false;
+            int first3d = -1;
             if (sf.open(QIODevice::ReadOnly)) {
+                int oi = -1;
                 for (const QJsonValue &ov : QJsonDocument::fromJson(sf.readAll()).object().value("objects").toArray()) {
+                    ++oi;
                     const QJsonObject o = ov.toObject();
                     if (o.value("model").isString() && !o.value("model").toString().isEmpty() && SceneGeom::getBool(o, "visible", true)) {
                         has3d = true;
+                        first3d = oi;
                         break;
                     }
                 }
             }
             g["hasUnsupported3D"] = has3d;
+            // WE: transparentsorting / customsortorder yoksa objeler (perspektifte de) türünden bağımsız
+            // scene.json sırasıyla çizilir. 3B modeller tek öğede çizildiği için ilk modelin sırasını alır.
+            g["model3dOrder"] = first3d;
             // SceneScript getParent/getChildren/getTransformMatrix için obje hiyerarşisi (id, ebeveyn,
             // yerel dönüşüm). Katman olarak çizilmeyen ebeveynler (gruplar) de burada; script'ler onları
             // durağan değerleriyle görür.
@@ -1168,7 +1175,6 @@ public:
                                     {"config", o.toVariantMap()}};
             }
             g["objects"] = objs;
-            if (has3d) std::cerr << "[SCENE] 3B model objeleri var (WeScene3D ile çizilir): " << extractDir.toStdString() << std::endl;
             // Ses objeleri ("sound": [dosyalar]) — WE kuralı:
             // volume, mintime, maxtime, playbackmode (loop / random / single), startsilent. Çalma WallpaperOutput.qml'de.
             QVariantList sounds;
@@ -1195,13 +1201,14 @@ public:
                                       {"startsilent", SceneGeom::getBool(o, "startsilent", false)}};
             }
             g["sounds"] = sounds;
+            if (has3d) std::cerr << "[SCENE] 3B model objeleri var (WeScene3D ile çizilir): " << extractDir.toStdString() << std::endl;
         }
         g["cameraShake"] = flag("camerashake", false);
         g["cameraShakeAmplitude"] = num("camerashakeamplitude", 0.5);
         g["cameraShakeRoughness"] = num("camerashakeroughness", 1.0);
         g["cameraShakeSpeed"] = num("camerashakespeed", 3.0);
-        return g;
         { const QJsonValue op = gen.value("orthogonalprojection"); g["ortho"] = !(op.isNull() || op.isUndefined()); }
+        return g;
     }
 
     QVariantList resolveParticleSystems(const QString &extractDir) {
@@ -2405,7 +2412,6 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
                 }
                 tl["halign"] = SceneGeom::getString(obj, "horizontalalign", "center");
                 tl["valign"] = SceneGeom::getString(obj, "verticalalign", "center");
-                const QString fontRel = SceneGeom::getString(obj, "font");
                 // WE metin düzeni:
                 //   limitwidth → maxwidth (int'e kesilir) genişlikte son boşluktan kaydırma; limitrows → maxrows satır,
                 //   limituseellipsis → son satır sondaki boşluklar atılıp "…" ile kesilir; blockalign → kaydırılan satırlar
@@ -2421,6 +2427,7 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
                     tl["opaqueBackground"] = SceneGeom::getBool(obj, "opaquebackground", false);
                     tl["backgroundHex"] = SceneGeom::colorHex(obj, "backgroundcolor", QStringLiteral("#000000"));
                 }
+                const QString fontRel = SceneGeom::getString(obj, "font");
                 if (fontRel.startsWith("systemfont_")) {
                     tl["fontFamily"] = fontRel.mid(11);
                 } else if (!fontRel.isEmpty() && QFileInfo::exists(extractDir + "/" + fontRel)) {
@@ -2500,11 +2507,13 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
                 QFile mf2(mpath);
                 if (mf2.open(QIODevice::ReadOnly)) {
                     const QJsonObject mo = QJsonDocument::fromJson(mf2.readAll()).object();
-                    if (mo.value("passthrough").toBool(false)) {
-                        layer["isCompose"] = true;
-                        layer["isFullscreen"] = mo.value("fullscreen").toBool(false);
+                    if (mo.value("passthrough").toBool(false)) layer["isCompose"] = true;
+                    // WE: model "fullscreen" bayrağı (passthrough olsun olmasın) katmanı kırpma uzayında
+                    // çizer, görünür ekranı kaplar (cloudsbg gibi kendi shader'lı tam ekran katmanlar dahil).
+                    if (mo.value("fullscreen").toBool(false)) {
+                        layer["_modelFullscreen"] = true;
+                        layer["isFullscreen"] = true;
                     }
-                    if (mo.value("fullscreen").toBool(false)) layer["_modelFullscreen"] = true;
                 }
             }
             // Puppet warp: model json'unda "puppet" varsa katman iskelete bağlı bir ağ olarak çizilir
@@ -2798,13 +2807,13 @@ for (int i = 0; i < tr.samplerNames.size(); ++i) {
                     double scale = f.value("scale").toDouble(1.0);
                     if (scale <= 0) scale = 1.0;
                     fm["scale"] = scale;
-                    fbosOut << fm;
                     // WE: format adı (rgba_backbuffer HDR sahnede 16F), "uvs": "repeat"
                     // → sarmalı örnekleme, width/height verilirse sabit boyut (yoksa 0xffff = kullanılmaz).
                     fm["format"] = f.value("format").toString();
                     fm["repeat"] = f.value("uvs").toString() == QLatin1String("repeat");
                     fm["width"] = f.value("width").isDouble() ? f.value("width").toDouble() : 0.0;
                     fm["height"] = f.value("height").isDouble() ? f.value("height").toDouble() : 0.0;
+                    fbosOut << fm;
                 }
 
                 QVariantMap effectOut;
@@ -3984,7 +3993,11 @@ public:
         // Başka bir kopya bu FIFO'yu zaten dinliyorsa (yazma ucu hemen açılabiliyorsa) ona
         // dokunma: eskiden ikinci kopya FIFO'yu silip yeniden oluşturuyor, kapanırken de
         // siliyordu; çalışan kopyanın show/hide/toggle komutları kopuyordu.
-        const int probe = ::open(m_path.toLocal8Bit().constData(), O_WRONLY | O_NONBLOCK);
+        // Yol FIFO değilse (uygulama kapalıyken "echo hide > ..." normal dosya oluşturur) yazma ucu her zaman
+        // açılabildiği için eskiden "başka kopya dinliyor" sanılıp FIFO hiç kurulmuyordu: önce türü kontrol et.
+        struct stat st;
+        const bool isFifo = ::stat(m_path.toLocal8Bit().constData(), &st) == 0 && S_ISFIFO(st.st_mode);
+        const int probe = isFifo ? ::open(m_path.toLocal8Bit().constData(), O_WRONLY | O_NONBLOCK) : -1;
         if (probe >= 0) {
             ::close(probe);
             std::cerr << "[FIFO] " << m_path.toStdString()

@@ -63,7 +63,8 @@ Item {
         if (scriptGeom || !layerData || !layerData.isFullscreen) return null
         var sc = parallaxScene
         if (!sc || !sc.parent) return null
-        return { x: -sc.x, y: -sc.y, w: sc.parent.width, h: sc.parent.height }
+        // Kırpma uzayı: kamera sarsıntısının ötelemesinden de etkilenmez
+        return { x: -sc.x - (sc.shakeX || 0), y: -sc.y - (sc.shakeY || 0), w: sc.parent.width, h: sc.parent.height }
     }
     x: scriptRect ? scriptRect.x : screenRect ? screenRect.x : (layerData && layerData.xFrac !== undefined ? layerData.xFrac : 0) * parent.width
     y: scriptRect ? scriptRect.y : screenRect ? screenRect.y : (layerData && layerData.yFrac !== undefined ? layerData.yFrac : 0) * parent.height
@@ -220,6 +221,12 @@ Item {
         if (layerData.valign === "top") return 0
         return layerData.valign === "bottom" ? layerTextMetrics.descent : layerTextMetrics.descent / 2
     }
+    // WE: opaquebackground → metin hedefi backgroundcolor ile temizlenir, alfa = obje alfası
+    Rectangle {
+        anchors.fill: parent
+        visible: !!(layerData && layerData.isText && layerData.opaqueBackground)
+        color: (layerData && layerData.backgroundHex) ? layerData.backgroundHex : "#000000"
+    }
     Text {
         id: layerTextItem
         // Yatay ölçek (textScaleX) ayrı: metin ölçeksiz genişlikte dizilir, sonra yatayda sıkıştırılır.
@@ -231,12 +238,6 @@ Item {
         readonly property real dynY: layerRoot.scriptRect ? layerRoot.scriptRect.ty : 1
         width: parent.width / (scaleX * Math.max(dynX, 0.001))
         height: parent.height / Math.max(dynY, 0.001)
-    // WE: opaquebackground → metin hedefi backgroundcolor ile temizlenir, alfa = obje alfası
-    Rectangle {
-        anchors.fill: parent
-        visible: !!(layerData && layerData.isText && layerData.opaqueBackground)
-        color: (layerData && layerData.backgroundHex) ? layerData.backgroundHex : "#000000"
-    }
         transform: Scale { xScale: layerTextItem.scaleX * layerTextItem.dynX; yScale: layerTextItem.dynY }
         visible: !!(layerData && layerData.isText) && dynX > 0.001 && dynY > 0.001
         // Script'li metinler (saat, tarih): her saniye çalıştırılır; script yoksa ya da
@@ -265,7 +266,12 @@ Item {
         // Kaydırma öğe konumuyla değil iç boşlukla: karışım modlu metin ShaderEffectSource ile kendi
         // dikdörtgeninden yakalanıyor, öğeyi taşımak yakalanan görüntüyü değiştirmiyordu.
         readonly property real basePad: ((layerData && layerData.paddingFrac) ? layerData.paddingFrac : 0) * layerRoot.parent.height
+        // Kaydırma genişliği = maxwidth: kutu daha genişse fazlası hizaya göre yan boşluklara eklenir.
+        readonly property real wrapExtra: weLimitWidth
+            ? Math.max(0, width - 2 * basePad - (layerData.maxWidthFrac || 0) * layerRoot.parent.height) : 0
         padding: basePad
+        leftPadding: basePad + (layerData && layerData.halign === "left" ? 0 : layerData && layerData.halign === "right" ? wrapExtra : wrapExtra / 2)
+        rightPadding: basePad + (layerData && layerData.halign === "right" ? 0 : layerData && layerData.halign === "left" ? wrapExtra : wrapExtra / 2)
         topPadding: basePad + layerRoot.textBaselineShift
         bottomPadding: basePad - layerRoot.textBaselineShift
         horizontalAlignment: (layerData && layerData.blockAlign && weLimitWidth) ? Text.AlignJustify
@@ -277,12 +283,7 @@ Item {
 
     MediaPlayer {
         id: layerPlayer
-        // Kaydırma genişliği = maxwidth: kutu daha genişse fazlası hizaya göre yan boşluklara eklenir.
-        readonly property real wrapExtra: weLimitWidth
-            ? Math.max(0, width - 2 * basePad - (layerData.maxWidthFrac || 0) * layerRoot.parent.height) : 0
         source: (layerData && layerData.isVideo && layerData.imagePath) ? layerData.imagePath : ""
-        leftPadding: basePad + (layerData && layerData.halign === "left" ? 0 : layerData && layerData.halign === "right" ? wrapExtra : wrapExtra / 2)
-        rightPadding: basePad + (layerData && layerData.halign === "right" ? 0 : layerData && layerData.halign === "left" ? wrapExtra : wrapExtra / 2)
         videoOutput: layerVideoOutput
         loops: MediaPlayer.Infinite
         audioOutput: AudioOutput { volume: 0; muted: true }
@@ -601,6 +602,20 @@ Item {
         var sc = parallaxScene
         return (sc && sc.canvasW > 0 && sc.width > 0) ? sc.canvasW / sc.width : 1
     }
+    // WE fbo biçimi: kayan noktalı biçimler (…16f, HDR sahnede rgba/rgb_backbuffer)
+    // 16 bit float doku; 16 bit tamsayılı biçimler (rgba16161616, rgb161616) için Qt'de karşılık yok → 16F.
+    // "uvs": "repeat" → sarmalı örnekleme (varsayılan kenara kırpma). width/height → sabit boyut.
+    function applyFboFormat(item, eff, index, def) {
+        if (!def || !item || !eff.samplerNames || index >= eff.samplerNames.length) return
+        var src = item[eff.samplerNames[index]]
+        if (!src) return
+        var fmt = def.format || ""
+        var hdr = !!(parallaxScene && parallaxScene.sceneGeneral && parallaxScene.sceneGeneral.hdr === true)
+        var isFloat = fmt.indexOf("16") >= 0 || ((fmt === "rgba_backbuffer" || fmt === "rgb_backbuffer") && hdr)
+        if (isFloat && src.format !== undefined) src.format = ShaderEffectSource.RGBA16F
+        if (def.repeat && src.wrapMode !== undefined) src.wrapMode = ShaderEffectSource.Repeat
+        if (def.width > 0 && def.height > 0 && src.textureSize !== undefined) src.textureSize = Qt.size(def.width, def.height)
+    }
     function overrideFboResolution(item, eff, index, pixelW, pixelH, fboScale) {
         if (!item || !eff.samplerNames || index >= eff.samplerNames.length) return
         var resName = "g_Texture" + index + "Resolution"
@@ -619,20 +634,6 @@ Item {
     // Çok-pass bir efektin (eff.multiPass === true) tüm alt-pass'larını gerçek
     // bir render-graph olarak kurar: her pass kendi ShaderEffect'i, "target"ı
     // olan pass'lar bir sonraki pass'lara "fboItems" üzerinden isimle bağlanan
-    // WE fbo biçimi: kayan noktalı biçimler (…16f, HDR sahnede rgba/rgb_backbuffer)
-    // 16 bit float doku; 16 bit tamsayılı biçimler (rgba16161616, rgb161616) için Qt'de karşılık yok → 16F.
-    // "uvs": "repeat" → sarmalı örnekleme (varsayılan kenara kırpma). width/height → sabit boyut.
-    function applyFboFormat(item, eff, index, def) {
-        if (!def || !item || !eff.samplerNames || index >= eff.samplerNames.length) return
-        var src = item[eff.samplerNames[index]]
-        if (!src) return
-        var fmt = def.format || ""
-        var hdr = !!(parallaxScene && parallaxScene.sceneGeneral && parallaxScene.sceneGeneral.hdr === true)
-        var isFloat = fmt.indexOf("16") >= 0 || ((fmt === "rgba_backbuffer" || fmt === "rgb_backbuffer") && hdr)
-        if (isFloat && src.format !== undefined) src.format = ShaderEffectSource.RGBA16F
-        if (def.repeat && src.wrapMode !== undefined) src.wrapMode = ShaderEffectSource.Repeat
-        if (def.width > 0 && def.height > 0 && src.textureSize !== undefined) src.textureSize = Qt.size(def.width, def.height)
-    }
     // ara ShaderEffectSource'lar üretir, "target"ı OLMAYAN pass zincirin
     // GÖRÜNÜR son çıktısıdır (dıştaki katman zincirine oradan devam edilir).
     // NOT: FBO'lar gerçek ayrı bir framebuffer nesnesi değil — QtQuick'in
@@ -641,9 +642,11 @@ Item {
     // hedefleri) pratikte eşdeğer bir sonuç verir.
     function runMultiPassEffect(eff, uniqueBaseName, inputSourceItem) {
         var fboScaleByName = {}
+        var fboDefByName = {}
         if (eff.fbos) {
             for (var f = 0; f < eff.fbos.length; f++) {
                 fboScaleByName[eff.fbos[f].name] = eff.fbos[f].scale || 1
+                fboDefByName[eff.fbos[f].name] = eff.fbos[f]
             }
         }
 
@@ -659,11 +662,9 @@ Item {
             if (subEff.command) {
                 if (subEff.command === "copy") {
                     if (fboItems[subEff.source]) fboItems[subEff.target] = fboItems[subEff.source]
-        var fboDefByName = {}
                 } else if (subEff.command === "swap") {
                     var tmp = fboItems[subEff.source]
                     fboItems[subEff.source] = fboItems[subEff.target]
-                fboDefByName[eff.fbos[f].name] = eff.fbos[f]
                     fboItems[subEff.target] = tmp
                 }
                 continue
@@ -689,6 +690,7 @@ Item {
                     var fw = Math.max(1, Math.round(layerRoot.width / scale))
                     var fh = Math.max(1, Math.round(layerRoot.height / scale))
                     overrideFboResolution(item, subEff, idx, fw, fh, scale)
+                    applyFboFormat(item, subEff, idx, fboDefByName[bindName])
                 }
             }
 
@@ -707,7 +709,6 @@ Item {
             var prod = fboItems[pb.name]
             if (!prod) continue
             bindSampler(pb.item, pb.eff, pb.index, prod)
-                    applyFboFormat(item, subEff, idx, fboDefByName[bindName])
             var sn = pb.eff.samplerNames ? pb.eff.samplerNames[pb.index] : null
             if (sn && pb.item[sn] && pb.item[sn].recursive !== undefined) pb.item[sn].recursive = true
         }

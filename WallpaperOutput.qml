@@ -425,8 +425,12 @@ Window {
 
         // WE her kareye sahnenin "clearcolor"ı ile başlar; görsellerin şeffaf kaldığı yerlerde bu
         // renk görünür (eskiden pencerenin siyahı görünüyordu).
+        // Temizleme tüm hedefi (ekranı) kaplar: kamera sarsıntısı kapsayıcıyı kaydırınca açılan kenar
+        // pencerenin siyahını değil clearcolor'ı göstermeli.
         Rectangle {
-            width: sceneLayersContainer.width; height: sceneLayersContainer.height
+            x: -sceneLayersContainer.x - sceneLayersContainer.shakeX
+            y: -sceneLayersContainer.y - sceneLayersContainer.shakeY
+            width: wallpaperOutputWindow.width; height: wallpaperOutputWindow.height
             z: -1000000
             visible: sceneLayersContainer.sceneGeneral.clearEnabled !== false
                      && sceneLayersContainer.sceneGeneral.hasUnsupported3D !== true
@@ -439,7 +443,10 @@ Window {
         WeScene3D {
             id: scene3d
             width: sceneLayersContainer.width; height: sceneLayersContainer.height
-            z: -999999
+            // WE: objeler scene.json sırasıyla çizilir; 3B modeller ilk modelin sırasında (önceki
+            // katmanların üstünde, sonrakilerin altında). Sıra bilinmiyorsa eskisi gibi en altta.
+            z: Number(sceneLayersContainer.sceneGeneral.model3dOrder) >= 0
+               ? Number(sceneLayersContainer.sceneGeneral.model3dOrder) - 0.5 : -999999
             sceneDir: (sceneLayersContainer.sceneGeneral.hasUnsupported3D === true && wallpaperOutputWindow.activeConfig._extractDir)
                       ? wallpaperOutputWindow.activeConfig._extractDir : ""
             visible: ready
